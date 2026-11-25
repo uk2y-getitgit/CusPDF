@@ -310,6 +310,13 @@ class SidePanel(QWidget):
     def checked_pages(self) -> list[int]:
         return self.list.checked_rows()
 
+    def clear_checked(self) -> None:
+        """고른 쪽을 모두 풀어준다 (넣기 버튼으로 넣은 뒤)."""
+        self.list.checked.clear()
+        self.list._anchor = None
+        self.list.checked_changed.emit()
+        self.list.viewport().update()
+
     def _update_button(self) -> None:
         count = len(self.list.checked)
         self.insert_button.setText(f"선택한 {count}쪽 넣기")

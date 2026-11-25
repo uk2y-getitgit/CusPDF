@@ -13,13 +13,17 @@ from app.convert import availability
 from app.convert.order import order_preview, sort_by_number
 from app.convert.worker import FILE_FILTER, Job, kind_of, start_worker, unsupported_message
 from app.pdf import arrange, generate
-from app.pdf.document import A4, PAPERS, OpenError, PdfDocument, load_source
+from app.pdf.compare import compare_file
+from app.pdf.document import A4, PAPERS, OpenError, PdfDocument, is_hwp, load_source
 from app.pdf.fonts import find_font, normalize
+from app.pdf.project import SUFFIX as PROJECT_SUFFIX
+from app.pdf.project import load_project, save_project
 from app.pdf.text_edit import EditError
+from app.settings import association
 from app.settings.store import Settings
 from app.ui.page_preview import PagePreview
 from app.ui.page_view import FIT_NONE, LAYOUTS, PT_TO_PX
-from app.ui.dialogs import FontMapDialog, PaperDialog
+from app.ui.dialogs import FontMapDialog, PaperDialog, RefreshDialog, RelinkDialog, ReplaceDialog
 from app.ui.drop_reader import has_droppable, is_ezpdf, read_drop, remember_foreground
 from app.ui.finish_panel import FinishPanel
 from app.ui.side_panel import SidePanel
@@ -49,6 +53,9 @@ class MainWindow(QMainWindow):
         self._search_index = -1
         self._anchor_row: int | None = None
         self._was_maximized = False
+        self._hwp_edit_queue: list[tuple[Path, dict]] = []   # 원본 hwp에도 고칠 글자 (차례로)
+        self._hwp_backed_up: set[Path] = set()              # 이번에 켠 뒤 백업을 남긴 원본
+        self._hwp_edit_was_same = False
 
         self.top_bar = TopBar()
         self.thumbnail_panel = ThumbnailPanel()
@@ -160,6 +167,8 @@ class MainWindow(QMainWindow):
         self.viewer.addAction(a["page_down"])
 
         menu["save_as"].triggered.connect(self.save)
+        menu["save_project"].triggered.connect(self.save_project_as)
+        menu["associate"].triggered.connect(self.associate_files)
         menu["open_folder"].triggered.connect(self.open_source_folder)
         menu["select_all"].triggered.connect(self.select_all)
         menu["fit_page"].triggered.connect(lambda: self.view.fit_page())
@@ -233,7 +242,7 @@ class MainWindow(QMainWindow):
 
         self.side_panel.closed.connect(self.close_side_panel)
         self.side_panel.change_requested.connect(lambda: self.open_side_pdf())
-        self.side_panel.insert_requested.connect(lambda: self.insert_side_pages(None))
+        self.side_panel.insert_requested.connect(lambda: self.insert_side_pages(None, clear_after=True))
         self.side_panel.list.preview_requested.connect(self.preview_side_page)
         self.side_panel.scale_changed.connect(lambda v: self.settings.__setitem__("side_thumb_scale", v))
 
@@ -262,6 +271,7 @@ class MainWindow(QMainWindow):
         fp.dividers_requested.connect(self.insert_dividers)
         fp.page_numbers_changed.connect(self.set_page_numbers)
         fp.replace_requested.connect(self.replace_selected_pages)
+        fp.refresh_requested.connect(lambda: self.check_changed_originals(quiet=False))
         fp.step_done.connect(self._finish_step_done)
         v.selection_bar.replace_clicked.connect(self.replace_selected_pages)
 
@@ -310,12 +320,12 @@ class MainWindow(QMainWindow):
             self.top_bar.set_history(False, False)
         self.top_bar.set_document_ready(has_pages)
         a = self.actions_by_key
-        for key in ("save", "save_as", "select_all", "fit_page", "fit_width", "actual_size",
+        for key in ("save", "save_as", "save_project", "select_all", "fit_page", "fit_width", "actual_size",
                     "rotate_view_left", "rotate_view_right", "find"):
             a[key].setEnabled(has_pages)
         a["undo"].setEnabled(bool(doc and doc.can_undo and not busy))
         a["redo"].setEnabled(bool(doc and doc.can_redo and not busy))
-        a["open_folder"].setEnabled(bool(doc and (doc.path or doc.sources)))
+        a["open_folder"].setEnabled(bool(doc and (doc.path or doc.sources or doc.project_path)))
 
     def _set_document(self, document: PdfDocument | None) -> None:
         if self.document and self.document is not document:
@@ -355,22 +365,39 @@ class MainWindow(QMainWindow):
         return folder if folder and Path(folder).is_dir() else str(Path.home() / "Documents")
 
     def choose_and_open(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "PDF 열기", self._start_folder(), "PDF 파일 (*.pdf)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "열기", self._start_folder(),
+            f"PDF·편집 기록 (*.pdf *{PROJECT_SUFFIX});;PDF 파일 (*.pdf);;편집 기록 (*{PROJECT_SUFFIX})")
         if path:
             self.open_pdf(Path(path))
 
     def open_pdf(self, path: Path) -> None:
+        """PDF 또는 편집 기록(.cuspdf)을 연다."""
+        path = Path(path)
         if not self._confirm_discard():
             return
+        is_project = path.suffix.lower() == PROJECT_SUFFIX
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._busy(path.name, "여는 중이에요")
         try:
-            document = PdfDocument.open(path)
+            document = load_project(path) if is_project else PdfDocument.open(path)
         except OpenError as error:
+            QApplication.restoreOverrideCursor()
+            self.viewer.progress_card.dismiss()
             QMessageBox.warning(self, "열 수 없어요", str(error))
             return
+        QApplication.restoreOverrideCursor()
+        self._done(path.name, f"{document.page_count}쪽을 열었어요")
         self.settings["last_folder"] = str(path.parent)
         self.settings.add_recent(path)
         self._set_document(document)
-        self.status.show_message(f"{document.name} 파일을 열었어요")
+        if is_project:
+            self._refresh_page_numbers()
+            self.status.show_message(f"{path.name} 편집 기록을 열었어요. 저장했던 그대로 이어서 작업할 수 있어요")
+            # 창이 다 그려진 뒤 원본 확인 (옮겨진 원본 다시 연결 → 바뀐 원본 알림)
+            QTimer.singleShot(300, self._check_originals_after_open)
+        else:
+            self.status.show_message(f"{document.name} 파일을 열었어요")
 
     def _confirm_discard(self) -> bool:
         """저장하지 않은 변경이 있으면 물어본다. 계속해도 되면 True."""
@@ -391,11 +418,16 @@ class MainWindow(QMainWindow):
         doc = self.document
         if not doc or not doc.page_count:
             return False
-        stem = doc.path.stem if doc.path else "보고서"
         folder = self.settings["save_folder"]
-        if not (folder and Path(folder).is_dir()):
-            folder = str(doc.path.parent) if doc.path else self._start_folder()
-        suggested = str(Path(folder) / f"{stem}_최종.pdf")
+        if doc.project_path:   # 편집 기록에서 이어 작업하면 그 기록과 같은 이름의 PDF로
+            if not (folder and Path(folder).is_dir()):
+                folder = str(doc.project_path.parent)
+            suggested = str(Path(folder) / f"{doc.project_path.stem}.pdf")
+        else:
+            stem = doc.path.stem if doc.path else "보고서"
+            if not (folder and Path(folder).is_dir()):
+                folder = str(doc.path.parent) if doc.path else self._start_folder()
+            suggested = str(Path(folder) / f"{stem}_최종.pdf")
         while True:
             path, _ = QFileDialog.getSaveFileName(self, "PDF 저장", suggested, "PDF 파일 (*.pdf)")
             if not path:
@@ -410,29 +442,106 @@ class MainWindow(QMainWindow):
                 continue
             break
         QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._busy(target.name, "PDF로 저장하는 중이에요")
         try:
             doc.save(target)
         except PermissionError:
             QApplication.restoreOverrideCursor()
+            self.viewer.progress_card.dismiss()
             QMessageBox.warning(self, "저장하지 못했어요",
                                 f"{target.name} 파일이 다른 프로그램에서 열려 있어요. 그 파일을 닫고 다시 저장해주세요.")
             return False
         except Exception as error:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
+            self.viewer.progress_card.dismiss()
             QMessageBox.warning(self, "저장하지 못했어요",
                                 f"{target.name} 파일을 저장하지 못했어요. 저장할 폴더에 쓸 수 있는지 확인해주세요.\n({error})")
             return False
+        # PDF와 같은 이름의 편집 기록(.cuspdf)도 같이 저장한다
+        project = target.with_suffix(PROJECT_SUFFIX)
+        project_error = ""
+        try:
+            save_project(doc, project)
+        except PermissionError:
+            project_error = f"{project.name} 파일이 다른 곳에서 쓰이고 있어요."
+        except Exception as error:  # noqa: BLE001
+            project_error = str(error)
         QApplication.restoreOverrideCursor()
+        self._done(target.name, "PDF와 편집 기록을 저장했어요" if not project_error else "PDF를 저장했어요")
         self.settings["last_folder"] = str(target.parent)
+        self.settings.add_recent(project if not project_error else target)
         self._update_ui()
-        self.status.show_message(f"{target.name} 파일로 저장했어요")
+        if project_error:
+            self.status.show_message(f"{target.name} 파일로 저장했어요")
+            QMessageBox.warning(self, "편집 기록은 저장하지 못했어요",
+                                f"PDF는 저장했지만 편집 기록({project.name})은 저장하지 못했어요. "
+                                f"전체 메뉴 › 편집 기록 저장으로 다시 저장해주세요.\n({project_error})")
+        else:
+            self.status.show_message(f"{target.name}와(과) 편집 기록 {project.name}을(를) 저장했어요")
         return True
+
+    def save_project_as(self) -> bool:
+        """편집 기록(.cuspdf)만 따로 저장한다. 나중에 열면 지금 편집하던 그대로 이어서 작업할 수 있다."""
+        doc = self.document
+        if not doc or not doc.page_count:
+            return False
+        if doc.project_path:
+            suggested = str(doc.project_path)
+        else:
+            stem = doc.path.stem if doc.path else "보고서"
+            folder = str(doc.path.parent) if doc.path else self._start_folder()
+            suggested = str(Path(folder) / f"{stem}_최종{PROJECT_SUFFIX}")
+        path, _ = QFileDialog.getSaveFileName(self, "편집 기록 저장", suggested, f"편집 기록 (*{PROJECT_SUFFIX})")
+        if not path:
+            return False
+        target = Path(path)
+        if target.suffix.lower() != PROJECT_SUFFIX:
+            target = target.with_suffix(PROJECT_SUFFIX)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self._busy(target.name, "편집 기록을 저장하는 중이에요")
+        try:
+            save_project(doc, target)
+        except Exception as error:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self.viewer.progress_card.dismiss()
+            reason = ("그 파일이 다른 곳에서 쓰이고 있어요. 닫고 다시 저장해주세요." if isinstance(error, PermissionError)
+                      else f"저장할 폴더에 쓸 수 있는지 확인해주세요.\n({error})")
+            QMessageBox.warning(self, "저장하지 못했어요", f"{target.name} 파일을 저장하지 못했어요. {reason}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._done(target.name, "편집 기록을 저장했어요")
+        doc.mark_saved()
+        self.settings["last_folder"] = str(target.parent)
+        self.settings.add_recent(target)
+        self._update_ui()
+        self.status.show_message(f"편집 기록 {target.name}을(를) 저장했어요")
+        return True
+
+    def associate_files(self) -> None:
+        """탐색기에서 .cuspdf를 두 번 누르면 이 프로그램으로 열리게 등록한다 (사용자 계정에만)."""
+        if association.is_registered():
+            QMessageBox.information(self, "이미 연결되어 있어요",
+                                    ".cuspdf 파일은 이미 이 프로그램으로 열려요.")
+            return
+        answer = QMessageBox.question(
+            self, ".cuspdf 파일 연결",
+            "탐색기에서 .cuspdf 파일을 두 번 누르면 이 프로그램으로 열리게 윈도우에 등록할까요?\n\n"
+            "지금 사용자 계정에만 등록하고 관리자 권한은 필요 없어요.\n"
+            "프로그램 폴더를 옮기면 이 메뉴를 다시 한 번 눌러주세요.")
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            association.register()
+        except OSError as error:
+            QMessageBox.warning(self, "등록하지 못했어요", f"윈도우에 등록하지 못했어요. ({error})")
+            return
+        self.status.show_message("이제 탐색기에서 .cuspdf 파일을 두 번 누르면 이 프로그램으로 열려요")
 
     def open_source_folder(self) -> None:
         doc = self.document
         if not doc:
             return
-        path = doc.path or next((s.path for s in doc.sources if s.path), None)
+        path = doc.path or next((s.path for s in doc.sources if s.path and s.path.exists()), doc.project_path)
         if path and path.parent.is_dir():
             os.startfile(path.parent)
 
@@ -608,6 +717,15 @@ class MainWindow(QMainWindow):
         if self._thread is not None:
             QMessageBox.information(self, "파일을 넣는 중이에요", "앞의 파일을 넣는 중이에요. 끝난 뒤 다시 넣어주세요.")
             return
+        projects = [p for p in paths if p.suffix.lower() == PROJECT_SUFFIX]
+        if projects:
+            if len(paths) == 1:
+                self.open_pdf(projects[0])
+                return
+            QMessageBox.information(self, "편집 기록은 따로 열어주세요",
+                                    f"{projects[0].name}은(는) 편집 기록 파일이라 쪽으로 넣을 수 없어요. "
+                                    "[열기]로 따로 열어주세요.")
+            paths = [p for p in paths if p.suffix.lower() != PROJECT_SUFFIX]
         problems = [unsupported_message(p) for p in paths if p.is_dir() or not kind_of(p)]
         paths = [p for p in paths if p.is_file() and kind_of(p)]
         if self.settings["auto_sort"]:
@@ -635,6 +753,9 @@ class MainWindow(QMainWindow):
         (lambda로 받으면 작업 스레드에서 바로 실행되어 화면을 건드리다 프로그램이 멈출 수 있다)"""
         self._on_job_converted = on_converted
         self._jobs_done = on_finished
+        self._job_kinds = {job.kind for job in jobs}
+        self._job_failed = 0
+        self._job_total = len(jobs)
         self._thread, self._worker = start_worker(jobs, self)
         self._worker.progress.connect(self._on_job_progress, Qt.QueuedConnection)
         self._worker.converted.connect(self._on_job_converted_slot, Qt.QueuedConnection)
@@ -643,19 +764,41 @@ class MainWindow(QMainWindow):
         self._thread.start()
 
     def _on_job_progress(self, name: str, stage: str, done: int, total: int) -> None:
+        if done >= total:
+            return   # 끝남 표시는 _on_jobs_finished에서 (실패 여부를 알고 나서)
         self.viewer.progress_card.show_progress(name, stage, done, total)
         self.viewer.place_overlays()
 
     def _on_job_converted_slot(self, job: Job, pdf: str, error: str) -> None:
+        if error:
+            self._job_failed += 1
         self._on_job_converted(job, pdf, error)
 
     def _on_jobs_finished(self) -> None:
         self._thread.wait()
         self._worker.cleanup()
         self._thread = self._worker = None
-        QTimer.singleShot(1200, self.viewer.progress_card.hide)
+        card = self.viewer.progress_card
+        if self._job_failed >= self._job_total:
+            card.dismiss()          # 모두 실패: 체크 없이 치우고 안내 창으로 알린다
+        else:
+            edit = self._job_kinds == {"hwp_edit"}
+            title = "원본 hwp" if edit else "변환"
+            stage = "원본을 고쳤어요" if edit else f"{self._job_total - self._job_failed}개 파일을 변환했어요"
+            card.show_done(title, stage)
+            self.viewer.place_overlays()
         self._jobs_done()
         self._update_ui()
+
+    def _busy(self, name: str, stage: str) -> None:
+        """저장·열기처럼 짧게 화면이 멈추는 일 앞에: 도는 표시를 먼저 그려 둔다."""
+        self.viewer.progress_card.show_busy(name, stage)
+        self.viewer.place_overlays()
+        self.viewer.progress_card.repaint()
+
+    def _done(self, name: str, stage: str) -> None:
+        self.viewer.progress_card.show_done(name, stage)
+        self.viewer.place_overlays()
 
     def _on_converted(self, job: Job, pdf: str, error: str) -> None:
         if error:
@@ -758,7 +901,7 @@ class MainWindow(QMainWindow):
         self.top_bar.finish_button.setChecked(False)
         self.viewer.place_overlays()
 
-    def insert_side_pages(self, at: int | None) -> None:
+    def insert_side_pages(self, at: int | None, clear_after: bool = False) -> None:
         source = self.side_panel.source
         pages = self.side_panel.checked_pages()
         if not source or not pages or self._thread is not None:
@@ -771,6 +914,8 @@ class MainWindow(QMainWindow):
         if self._side_insert_at is not None:
             self._side_insert_at = rows[-1] + 1
         self._after_edit(fresh=rows, message=f"{source.name}에서 {len(rows)}쪽을 넣었어요")
+        if clear_after:   # [선택한 N쪽 넣기]로 넣은 뒤에는 옆 창 선택을 풀어준다 (2026-11-18)
+            self.side_panel.clear_checked()
 
     # =====================================================================
     # 창에 끌어다 놓기 (썸네일 패널 밖)
@@ -779,8 +924,14 @@ class MainWindow(QMainWindow):
         if has_droppable(event.mimeData()):
             remember_foreground()  # 끌기를 시작한 프로그램 창 (ezPDF 등)
             event.acceptProposedAction()
+            self.viewer.drop_zone.set_active(True)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self.viewer.drop_zone.set_active(False)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self.viewer.drop_zone.set_active(False)
         content = read_drop(event.mimeData())
         event.acceptProposedAction()
         if content.ezpdf is not None or is_ezpdf(content.formats):
@@ -790,6 +941,9 @@ class MainWindow(QMainWindow):
             self.show_unreadable_drop()
             return
         paths = content.paths
+        if len(paths) == 1 and paths[0].suffix.lower() == PROJECT_SUFFIX:   # 편집 기록은 언제나 열기
+            self.open_pdf(paths[0])
+            return
         # 아무것도 열려 있지 않을 때 탐색기의 PDF 하나 → 그 PDF 열기. 그 밖에는 맨 끝에 넣기
         if not (self.document and self.document.page_count) and len(paths) == 1 \
                 and paths[0].suffix.lower() == ".pdf" and not content.from_reader:
@@ -1007,7 +1161,10 @@ class MainWindow(QMainWindow):
         canvas.update()
         font = find_font(selection.font, selection.bold, self.settings["font_map"] or {})
         note = "여러 줄을 감싸서 첫 줄만 골랐어요. 다른 줄은 따로 골라주세요." if selection.multiline else ""
-        self.text_panel.show_selection(selection, font, note)
+        source = doc.pages[index].source
+        hwp_name = source.name if is_hwp(source) and source.path.exists() else ""
+        self.text_panel.sync_hwp.setChecked(bool(self.settings["sync_hwp"]))
+        self.text_panel.show_selection(selection, font, note, hwp_name)
 
     def _update_edit_preview(self) -> None:
         if self._edit_index is None:
@@ -1039,7 +1196,7 @@ class MainWindow(QMainWindow):
         box = canvas._pt_rect(*canvas.edit_target).toAlignedRect()
         top_left = canvas.mapTo(self.viewer, box.topLeft())
         target = box.translated(top_left - box.topLeft())
-        card.place_near(target, self.viewer.rect())
+        card.place_near(target, self.viewer.rect().adjusted(0, 0, 0, -SIZE["viewer_footer"]))  # 아래 고정 줄 위까지
 
     def apply_text_edit(self) -> None:
         if self._edit_index is None:
@@ -1048,6 +1205,14 @@ class MainWindow(QMainWindow):
         new_text, font = panel.new_text.text(), panel.font_path()
         if not font:
             return
+        ref = self.document.pages[index]
+        sync = panel.sync_hwp.isVisibleTo(panel) and new_text != selection.text
+        if panel.sync_hwp.isVisibleTo(panel):
+            self.settings["sync_hwp"] = panel.sync_hwp.isChecked()
+        sync = sync and panel.sync_hwp.isChecked()
+        if sync:   # 고치기 전 PDF에서 몇 번째 글자인지 (원본 hwp의 같은 쪽에 같은 글자가 여러 곳일 때)
+            ordinal, count = self.document.occurrence(index, selection)
+            page = self.document.original_page(index)
         try:
             self.document.apply_text_edit(index, selection, new_text, font)
         except EditError as error:
@@ -1064,6 +1229,37 @@ class MainWindow(QMainWindow):
         self.viewer.edit_preview.hide()
         self._after_edit(message=f"{index + 1}쪽 글자를 고쳤어요: {selection.text} → {new_text}")
         panel.reset("고쳤어요. 다른 글자를 고르거나 위쪽 [완료]를 누르세요.")
+        if sync:
+            self._queue_hwp_edit(ref.source.path, dict(old=selection.text, new=new_text, page=page,
+                                                       ordinal=ordinal, count=count))
+
+    # ---------- 원본 hwp에도 고치기 (2026-11-12) ----------
+    def _queue_hwp_edit(self, path: Path, edit: dict) -> None:
+        """PDF에서 고친 글자를 원본 hwp에서도 고친다. 다른 작업 중이면 끝난 뒤 차례로 한다."""
+        self._hwp_edit_queue.append((path, edit))
+        self._next_hwp_edit()
+
+    def _next_hwp_edit(self) -> None:
+        if self._thread is not None or not self._hwp_edit_queue or not self.document:
+            return
+        path, edit = self._hwp_edit_queue.pop(0)
+        edit["backup"] = path not in self._hwp_backed_up     # 프로그램을 켠 뒤 그 파일을 처음 고칠 때 백업
+        # 이미 바뀐 원본(한글에서 따로 고친 것)이면 알림이 사라지지 않게 지문을 새로 고치지 않는다
+        self._hwp_edit_was_same = self.document.hwp_block(path).changed() is False
+        self._run_jobs([Job(path, "hwp_edit", edit)], self._on_hwp_edited, self._on_hwp_edit_finished)
+
+    def _on_hwp_edited(self, job: Job, _pdf: str, error: str) -> None:
+        if error:
+            QMessageBox.warning(self, "원본 hwp는 고치지 못했어요",
+                                f"PDF의 글자는 고쳤어요.\n\n{error}")
+            return
+        self._hwp_backed_up.add(job.path)
+        if self._hwp_edit_was_same and self.document:
+            self.document.update_fingerprint(job.path)
+        self.status.show_message(f"{job.result}. 되돌리기(Ctrl+Z)는 PDF만 돌려요")
+
+    def _on_hwp_edit_finished(self) -> None:
+        QTimer.singleShot(0, self._next_hwp_edit)
 
     def _cancel_edit_selection(self) -> None:
         self._edit_index = None
@@ -1101,7 +1297,12 @@ class MainWindow(QMainWindow):
 
     def _finish_step_done(self, key: str) -> None:
         if self.document:
-            self.document.finish_done.add(key)
+            note = ""
+            if key == "numbers":
+                numbers = self.document.page_numbers
+                note = (f"{generate.POSITIONS[numbers.position]}에 '{generate.FORMATS[numbers.style]}' 형식으로 넣어요"
+                        if numbers else "쪽번호는 넣지 않아요")
+            self.document.finish(key, note)
             self._refresh_finish()
 
     def _presets(self) -> dict[str, list[str]]:
@@ -1143,7 +1344,7 @@ class MainWindow(QMainWindow):
         doc = self.document
         before = list(doc.pages)
         doc.reorder(arrange.sort_by_preset(doc.pages, order), "순서 정렬")
-        doc.finish_done.add("order")
+        doc.finish("order", f"{' → '.join(order)} 순서로 정렬했어요")
         moved = doc.pages != before
         self._after_edit(message=f"{' → '.join(order)} 순서로 정렬했어요" if moved else "이미 이 순서예요")
 
@@ -1161,7 +1362,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         new = doc.replace_with(indices, sheet, "사진대지", "사진 대지", "사진 대지 만들기")
-        doc.finish_done.add("photos")
+        doc.finish("photos", f"사진 {len(indices)}장을 {len(new)}쪽으로 모았어요")
         self._after_edit(fresh=new, message=f"사진 {len(indices)}장을 {len(new)}쪽 사진 대지로 만들었어요")
 
     def insert_dividers(self, chosen: list[tuple[int, str]]) -> None:
@@ -1172,7 +1373,7 @@ class MainWindow(QMainWindow):
         doc.end_group()
         doc.rename_last_undo(f"간지 {len(chosen)}개 넣기")
         fresh = [start + n for n, (start, _) in enumerate(sorted(chosen))]
-        doc.finish_done.add("dividers")
+        doc.finish("dividers", f"간지 {len(chosen)}쪽을 넣었어요")
         self._after_edit(fresh=fresh, message=f"간지 {len(chosen)}쪽을 넣었어요")
 
     def set_page_numbers(self, numbers) -> None:
@@ -1192,7 +1393,7 @@ class MainWindow(QMainWindow):
         canvas.update()
 
     # =====================================================================
-    # 페이지 교체 (원본 hwp의 같은 쪽만 다시 변환해 바꿔 끼우기)
+    # 페이지 교체: 고른 쪽의 원본 hwp 전체를 다시 변환해 한 쪽씩 비교하고, 바뀐 쪽만 골라 바꿔 끼운다
     # =====================================================================
     def replace_selected_pages(self) -> None:
         doc = self.document
@@ -1202,12 +1403,13 @@ class MainWindow(QMainWindow):
             return
         if self._thread is not None:
             return
-        by_file: dict[Path, list[int]] = {}
+        hwp_files: dict[Path, list[int]] = {}      # hwp에서 변환해 넣은 쪽 → 비교해서 바뀐 쪽만
+        plain: dict[Path, list[int]] = {}          # 열어 둔 보고서 PDF 쪽 → 고른 쪽만 같은 번호로 (예전 방식)
         opened, others = [], []
         for row in rows:
             source = doc.pages[row].source
-            if source and source.kind == "hwp" and source.path and source.path.suffix.lower() in (".hwp", ".hwpx"):
-                by_file.setdefault(source.path, []).append(row)
+            if is_hwp(source):
+                hwp_files.setdefault(source.path, []).append(row)
             elif source and source.kind == "본문":
                 opened.append(row)
             else:
@@ -1217,53 +1419,179 @@ class MainWindow(QMainWindow):
                 self, f"{len(opened)}쪽의 원본 hwp 고르기 (이 PDF를 만든 hwp 파일)", self._start_folder(),
                 "한글 파일 (*.hwp *.hwpx)")
             if path:
-                by_file.setdefault(Path(path), []).extend(opened)
-        if not by_file:
+                plain.setdefault(Path(path), []).extend(opened)
+        if not hwp_files and not plain:
             if others:
                 QMessageBox.information(self, "hwp에서 온 쪽이 아니에요",
                                         "첨부 쪽은 원본 파일에서 고친 뒤 다시 넣어주세요. "
                                         "페이지 교체는 hwp에서 온 본문 쪽만 할 수 있어요.")
             return
-        missing = [p.name for p in by_file if not p.exists()]
+        missing = [p.name for p in [*hwp_files, *plain] if not p.exists()]
         if missing:
             QMessageBox.warning(self, "원본 hwp를 찾을 수 없어요",
                                 f"{', '.join(missing)} 파일을 찾을 수 없어요. 옮기거나 이름을 바꿨는지 확인해주세요.")
             return
-        self._replace_map = by_file
+        self._replace_hwp = hwp_files
+        self._replace_plain = plain
+        self._replace_sources: dict[Path, object] = {}
         self._replace_errors: list[str] = []
-        self._replaced: list[int] = []
-        doc.begin_group()
-        self._run_jobs([Job(p, "hwp") for p in by_file], self._on_replace_converted, self._on_replace_finished)
+        jobs = [Job(p, "hwp") for p in hwp_files] + [Job(p, "hwp") for p in plain if p not in hwp_files]
+        self._run_jobs(jobs, self._on_replace_converted, self._on_replace_finished)
 
     def _on_replace_converted(self, job: Job, pdf: str, error: str) -> None:
         if error:
             self._replace_errors.append(error)
             return
-        doc = self.document
         try:
-            source = load_source(pdf, "hwp", name=job.path.name, original=job.path)
+            self._replace_sources[job.path] = load_source(pdf, "hwp", name=job.path.name, original=job.path)
         except OpenError as open_error:
             self._replace_errors.append(str(open_error))
-            return
-        for row in self._replace_map[job.path]:
-            page = doc.original_page(row)
-            if page >= source.doc.page_count:
-                self._replace_errors.append(f"{job.path.name}에는 {page + 1}쪽이 없어요. 원본 hwp의 쪽 수가 줄었는지 확인해주세요.")
-                continue
-            doc.replace_page(row, source, page)
-            self._replaced.append(row)
-        self._after_edit(selected=self._replaced, fresh=list(self._replaced))
 
     def _on_replace_finished(self) -> None:
         doc = self.document
-        doc.end_group()
-        if self._replaced:
-            doc.rename_last_undo(f"{len(self._replaced)}쪽 페이지 교체")
-            doc.finish_done.add("replace")
-            self.status.show_message(f"{len(self._replaced)}쪽을 원본 hwp에서 다시 만들어 바꿨어요")
-            self._refresh_finish()
+        sources = self._replace_sources
         if self._replace_errors:
-            QMessageBox.warning(self, "바꾸지 못한 쪽이 있어요", "\n\n".join(self._replace_errors))
+            QMessageBox.warning(self, "바꾸지 못한 파일이 있어요", "\n\n".join(self._replace_errors))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            diffs = [compare_file(doc, path, sources[path], picked)
+                     for path, picked in self._replace_hwp.items() if path in sources]
+        finally:
+            QApplication.restoreOverrideCursor()
+        plan = []
+        if diffs:
+            dialog = ReplaceDialog(diffs, doc, self)
+            if not dialog.exec():
+                self.status.show_message("페이지 교체를 취소했어요")
+                return
+            plan = dialog.plan()
+        replaced, notes = [], []
+        doc.begin_group()
+        try:
+            for diff, how, pages in plan:
+                if how == "whole":
+                    fresh, more = doc.refresh_hwp(diff.path, diff.source)
+                    notes.extend(more)
+                    replaced.extend(fresh)
+                    continue
+                for d in pages:
+                    doc.replace_page(d.row, diff.source, d.page)
+                    replaced.append(d.row)
+            for path, rows in self._replace_plain.items():
+                source = sources.get(path)
+                if source is None:
+                    continue
+                for row in rows:
+                    page = doc.original_page(row)
+                    if page >= source.doc.page_count:
+                        notes.append(f"{path.name}에는 {page + 1}쪽이 없어요. 원본 hwp의 쪽 수가 줄었는지 확인해주세요.")
+                        continue
+                    doc.replace_page(row, source, page)
+                    replaced.append(row)
+        finally:
+            doc.end_group()
+        if not replaced:
+            if diffs:
+                self.status.show_message("바꾼 쪽이 없어요")
+            return
+        replaced = sorted(set(replaced))
+        doc.rename_last_undo(f"{len(replaced)}쪽 페이지 교체")
+        doc.finish("replace", f"{len(replaced)}쪽을 바꿨어요")
+        self._after_edit(selected=replaced, fresh=replaced,
+                         message=f"{len(replaced)}쪽을 원본 hwp에서 다시 만들어 바꿨어요. 되돌리려면 Ctrl+Z를 누르세요")
+        if notes:
+            QMessageBox.information(self, "바꾼 쪽을 확인해주세요", "\n\n".join(notes))
+
+    # =====================================================================
+    # 바뀐 원본 다시 넣기 (4단계: 원본 hwp를 고치면 그 장을 다시 변환해 갈아끼우기)
+    # =====================================================================
+    def _check_originals_after_open(self) -> None:
+        """편집 기록을 연 직후: 옮겨진 원본 다시 연결 → 바뀐 원본 알림."""
+        if not self.document or self._thread is not None:
+            return
+        self.relink_missing()
+        self.check_changed_originals(quiet=True)
+
+    def relink_missing(self) -> None:
+        doc = self.document
+        missing = []
+        for path in doc.hwp_paths():
+            if not path.exists():
+                block = doc.hwp_block(path)
+                missing.append((path, block.name, len(block.rows)))
+        if not missing:
+            return
+        start = str(doc.project_path.parent) if doc.project_path else self._start_folder()
+        dialog = RelinkDialog(missing, start, self)
+        if dialog.exec() and dialog.links:
+            for old, new in dialog.links.items():
+                doc.relink(old, new)
+            self._update_ui()
+            self.status.show_message(f"원본 파일 {len(dialog.links)}개를 다시 연결했어요")
+
+    def check_changed_originals(self, quiet: bool = False) -> None:
+        """보고서에 들어 있는 hwp 중 원본이 바뀐 파일을 찾아 보여주고, 고른 파일을 다시 변환해 갈아끼운다.
+        quiet=True면 바뀐 파일이 없을 때 아무 말도 하지 않는다 (편집 기록을 열 때)."""
+        doc = self.document
+        if not doc or self._thread is not None:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            states = [(block, block.changed()) for block in map(doc.hwp_block, doc.hwp_paths())]
+        finally:
+            QApplication.restoreOverrideCursor()
+        changed = [block for block, state in states if state]
+        missing = [block.name for block, state in states if state is None and not block.path.exists()]
+        if not changed:
+            if not quiet:
+                text = "보고서에 들어 있는 hwp 파일 중 원본이 바뀐 파일이 없어요."
+                if missing:
+                    text += f"\n\n찾을 수 없는 원본: {', '.join(missing)}\n옮겼다면 편집 기록을 다시 열어 연결해주세요."
+                QMessageBox.information(self, "바뀐 원본이 없어요", text)
+            return
+        dialog = RefreshDialog(changed, self)
+        if not dialog.exec():
+            self.status.show_message("바뀐 원본은 나중에 마무리 › 바뀐 원본 다시 넣기에서 넣을 수 있어요")
+            return
+        chosen = dialog.chosen()
+        if not chosen:
+            return
+        self._refresh_sources: list = []
+        self._refresh_notes: list[str] = []
+        self._refresh_errors: list[str] = []
+        doc.begin_group()
+        self._run_jobs([Job(p, "hwp") for p in chosen], self._on_refresh_converted, self._on_refresh_finished)
+
+    def _on_refresh_converted(self, job: Job, pdf: str, error: str) -> None:
+        if error:
+            self._refresh_errors.append(error)
+            return
+        try:
+            source = load_source(pdf, "hwp", name=job.path.name, original=job.path)
+        except OpenError as open_error:
+            self._refresh_errors.append(str(open_error))
+            return
+        fresh, notes = self.document.refresh_hwp(job.path, source)
+        if fresh:
+            self._refresh_sources.append(source)
+        self._refresh_notes.extend(notes)
+        self._after_edit(message=f"{job.path.name}을(를) 다시 넣었어요 ({len(fresh)}쪽)")
+
+    def _on_refresh_finished(self) -> None:
+        doc = self.document
+        doc.end_group()
+        done = self._refresh_sources
+        if done:
+            rows = [i for i, ref in enumerate(doc.pages) if any(ref.source is s for s in done)]
+            doc.rename_last_undo(f"바뀐 원본 {len(done)}개 다시 넣기")
+            doc.finish("refresh", f"{len(done)}개 파일을 다시 넣었어요")
+            self._after_edit(selected=rows, fresh=rows,
+                             message=f"바뀐 원본 {len(done)}개를 다시 넣었어요 ({len(rows)}쪽). "
+                                     "되돌리려면 Ctrl+Z를 누르세요")
+        if self._refresh_errors:
+            QMessageBox.warning(self, "다시 넣지 못한 파일이 있어요", "\n\n".join(self._refresh_errors))
+        if self._refresh_notes:
+            QMessageBox.information(self, "바꾼 쪽을 확인해주세요", "\n\n".join(self._refresh_notes))
 
     # =====================================================================
     # 안내 창

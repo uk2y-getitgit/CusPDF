@@ -3,7 +3,8 @@
 # 결과: build\dist\보고서PDF편집기\보고서PDF편집기.exe  (폴더째로 옮겨서 써야 함)
 
 $root = $PSScriptRoot
-& "$root\.venv\Scripts\pyinstaller.exe" "$root\main.py" --name "보고서PDF편집기" --windowed --noconfirm --clean `
+# pyinstaller.exe 실행기가 동작하지 않을 때가 있어 파이썬으로 직접 실행한다
+& "$root\.venv\Scripts\python.exe" -m PyInstaller "$root\main.py" --name "보고서PDF편집기" --windowed --noconfirm --clean `
   --icon "$root\app\resources\icon.ico" `
   --add-data "$root\app\resources;app\resources" `
   --exclude-module pandas --exclude-module numpy --exclude-module tkinter --exclude-module matplotlib --exclude-module pyhwpx `

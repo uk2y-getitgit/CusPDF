@@ -12,6 +12,7 @@ __pycache__/
 Test sample/
 tests/samples/
 Recod/
+error/
 
 # 기타
 .vscode/

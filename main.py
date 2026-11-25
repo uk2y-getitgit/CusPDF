@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -27,6 +28,10 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
+    # 탐색기에서 .cuspdf·PDF를 두 번 눌러 실행하면 그 파일을 연다
+    opened = [Path(arg) for arg in sys.argv[1:] if Path(arg).suffix.lower() in (".cuspdf", ".pdf")]
+    if opened and opened[0].exists():
+        QTimer.singleShot(0, lambda: window.open_pdf(opened[0]))
     return app.exec()
 
 

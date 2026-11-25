@@ -4,12 +4,13 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QToolButton, QVBoxLayout, QWidget
 
 from app.ui.icons import icon
+from app.ui.motion import StatusMark, cancel_fade, fade_out
 from app.ui.theme import COLOR, SIZE
 from app.ui.widgets import vline
 
 
 class SelectionBar(QWidget):
-    """쪽을 고르면 뷰어 아래 가운데에 나타난다: N쪽 선택됨 | 회전 | 삭제 | 페이지 교체 | ✕"""
+    """쪽을 고르면 뷰어 아래 고정 줄 왼쪽에 나타난다 (종이를 가리지 않게): N쪽 선택됨 | 회전 | 삭제 | 페이지 교체 | ✕"""
     rotate_clicked = Signal()
     delete_clicked = Signal()
     replace_clicked = Signal()
@@ -28,7 +29,7 @@ class SelectionBar(QWidget):
         self.delete_button = self._button("삭제", "trash", "선택한 쪽을 지워요 (Delete)")
         self.delete_button.setObjectName("dangerButton")
         self.delete_button.setIcon(icon("trash", "#F2A7A1"))
-        self.replace_button = self._button("페이지 교체", "replace", "원본 hwp에서 다시 변환해 바꿔 끼워요")
+        self.replace_button = self._button("페이지 교체", "replace", "원본 hwp를 다시 변환해 바뀐 쪽을 찾아 바꿔 끼워요 (한 쪽만 골라도 그 장 전체를 비교해요)")
         self.close_button = self._button("", "close", "선택 해제 (Esc)")
 
         layout.addWidget(self.count_label)
@@ -102,22 +103,28 @@ class EditPreview(QWidget):
         gap = 8
         x = max(area.left() + 8, min(target.center().x() - self.width() // 2, area.right() - self.width() - 8))
         y = target.bottom() + gap
-        if y + self.height() > area.bottom() - 70:     # 아래쪽 보기 막대와 겹치지 않게
+        if y + self.height() > area.bottom() - 8:
             y = target.top() - gap - self.height()
         self.move(int(x), int(max(area.top() + 8, y)))
 
 
 class ProgressCard(QWidget):
-    """변환 진행: 파일 이름, 지금 단계, 진행 막대 (뷰어 왼쪽 아래)."""
+    """작업 진행 카드 (뷰어 왼쪽 아래): [도는 표시] 파일 이름 / 지금 단계 / 진행 막대.
+    변환처럼 오래 걸리는 일은 도는 표시와 막대로, 저장·열기처럼 짧은 일은 끝났을 때 체크로 알린다.
+    끝나면 체크가 그려지고 잠시 뒤 서서히 사라진다."""
+    TEXT_WIDTH = 236
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("progressCard")
         self.setAttribute(Qt.WA_StyledBackground)
         self.setFixedWidth(300)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 14)
-        layout.setSpacing(4)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 12, 16, 14)
+        layout.setSpacing(10)
+        self.mark = StatusMark(20)
+        texts = QVBoxLayout()
+        texts.setSpacing(4)
         self.title = QLabel("")
         self.title.setStyleSheet("font-weight: 600;")
         self.stage = QLabel("")
@@ -125,18 +132,51 @@ class ProgressCard(QWidget):
         self.stage.setWordWrap(True)
         self.bar = QProgressBar()
         self.bar.setTextVisible(False)
-        layout.addWidget(self.title)
-        layout.addWidget(self.stage)
-        layout.addSpacing(4)
-        layout.addWidget(self.bar)
+        texts.addWidget(self.title)
+        texts.addWidget(self.stage)
+        texts.addSpacing(4)
+        texts.addWidget(self.bar)
+        layout.addWidget(self.mark, 0, Qt.AlignTop)
+        layout.addLayout(texts, 1)
         self.hide()
 
-    def show_progress(self, name: str, stage: str, done: int, total: int) -> None:
+    def _show(self, name: str, stage: str) -> None:
+        cancel_fade(self)
         metrics = self.title.fontMetrics()
-        self.title.setText(metrics.elidedText(name or "파일 넣기", Qt.ElideMiddle, 268))
-        self.stage.setText(f"{stage} ({min(done + 1, total)}/{total})" if done < total else stage)
-        self.bar.setMaximum(total)
-        self.bar.setValue(done)
+        self.title.setText(metrics.elidedText(name, Qt.ElideMiddle, self.TEXT_WIDTH))
+        self.stage.setText(stage)
         self.adjustSize()
         self.show()
         self.raise_()
+
+    def show_progress(self, name: str, stage: str, done: int, total: int) -> None:
+        """여러 파일 변환: 막대는 끝난 파일 수, 도는 표시는 지금 일하는 중이라는 뜻."""
+        if done >= total:
+            self.show_done(name or "다 끝났어요", stage)
+            return
+        self.bar.setMaximum(total)
+        self.bar.setValue(done)
+        self.bar.show()
+        self.mark.busy()
+        self._show(name or "파일 넣기", f"{stage} ({done + 1}/{total})")
+
+    def show_busy(self, name: str, stage: str) -> None:
+        """짧은 일(저장·열기): 막대 없이 도는 표시만. 부른 쪽은 바로 repaint해서 보이게 한다."""
+        self.bar.hide()
+        self.mark.busy()
+        self._show(name, stage)
+        self.repaint()
+
+    def show_done(self, name: str, stage: str, linger_ms: int = 1600) -> None:
+        """끝남: 체크를 그리고 linger_ms 뒤 서서히 사라진다."""
+        if self.bar.isVisible():
+            self.bar.setValue(self.bar.maximum())
+        self.mark.done()
+        self._show(name, stage)
+        fade_out(self, linger_ms)
+
+    def dismiss(self) -> None:
+        """실패 등으로 바로 치울 때."""
+        cancel_fade(self)
+        self.mark.stop()
+        self.hide()

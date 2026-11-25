@@ -23,6 +23,7 @@ STAGE_BY_KIND = {
     "docx": "워드로 PDF 만드는 중",
     "jpg": "사진을 쪽으로 만드는 중",
     "pdf": "PDF 읽는 중",
+    "hwp_edit": "원본 hwp 고치는 중",
 }
 FILE_FILTER = ("넣을 수 있는 파일 (*.hwp *.hwpx *.xlsx *.xls *.csv *.docx *.doc *.jpg *.jpeg *.png *.pdf);;"
                "모든 파일 (*.*)")
@@ -45,6 +46,8 @@ def unsupported_message(path: Path) -> str:
 class Job:
     path: Path
     kind: str
+    edit: dict | None = None   # hwp_edit: 원본 hwp 글자 고치기 (old, new, page, ordinal, count, backup)
+    result: str = ""           # hwp_edit: 끝난 뒤 알릴 문장
 
 
 class ConvertWorker(QObject):
@@ -79,6 +82,10 @@ class ConvertWorker(QObject):
         out = self.temp_dir / f"{number:03d}.pdf"
         if job.kind == "pdf":
             return job.path
+        if job.kind == "hwp_edit":
+            from app.convert.hwp import edit_hwp
+            job.result = edit_hwp(job.path, **job.edit)
+            return job.path
         if job.kind == "jpg":
             from app.convert.image import image_to_pdf
             image_to_pdf(job.path, out)
@@ -105,6 +112,8 @@ def _message(job: Job, error: Exception) -> str:
         return f"{job.path.name} 파일을 찾을 수 없어요. 옮기거나 지웠는지 확인해주세요."
     if isinstance(error, PermissionError):
         return f"{job.path.name} 파일을 읽을 수 없어요. 다른 프로그램에서 쓰고 있다면 닫고 다시 넣어주세요."
+    if job.kind == "hwp_edit":
+        return f"원본 {job.path.name}을(를) 고치지 못했어요. 한글에서 직접 고쳐주세요. ({error})"
     if job.kind == "jpg":
         return f"{job.path.name} 사진을 읽지 못했어요. 사진 파일이 손상되었는지 확인해주세요."
     return f"{job.path.name} 파일을 PDF로 바꾸지 못했어요. ({error})"

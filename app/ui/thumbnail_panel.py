@@ -9,7 +9,7 @@ from collections import OrderedDict
 
 from PySide6.QtCore import QByteArray, QMimeData, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListView, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QLabel, QListView, QListWidget, QListWidgetItem, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from app.pdf.document import PdfDocument
@@ -165,11 +165,32 @@ class ThumbnailList(QListWidget):
         self.doItemsLayout()
 
     def cell_width(self) -> int:
-        """칸 너비: 패널 너비에 들어가는 만큼 열을 만들고 똑같이 나눈다."""
-        width = max(1, self.viewport().width())
+        """칸 너비: 패널 너비에 들어가는 만큼 열을 만들고 똑같이 나눈다.
+        너비는 Qt가 칸을 줄 세울 때 쓰는 폭과 똑같이 잰다. Qt는 스크롤 막대가 생길 때를 대비해
+        기본 스크롤 막대 두께(약 16px)를 빼고 줄을 바꾸는데, 실제 막대는 얇아서(QSS) 안쪽 화면 폭으로 재면
+        칸이 몇 px 넓어져 한 줄에 다 안 들어가고 1열로 쌓이거나 왼쪽에 몰렸다 (2026-11-12 화면 녹화 오류)."""
+        bar = self.style().pixelMetric(QStyle.PM_ScrollBarExtent, None, self.verticalScrollBar())
+        frame = 0
+        if self.style().styleHint(QStyle.SH_ScrollView_FrameOnlyAroundContents, None, self):
+            frame = 2 * self.style().pixelMetric(QStyle.PM_DefaultFrameWidth, None, self)
+        width = max(1, self.maximumViewportSize().width() - bar - frame)
         least = THUMB_WIDTH[self.size_name] + 2 * PAD + 16
         self.columns = max(1, width // least)
         return width // self.columns - 2  # 딱 맞으면 줄이 넘어가므로 약간 여유
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """휠 한 칸에 움직이는 양을 Qt 기본값의 절반으로 줄인다 (2026-11-18 사용자 요청)."""
+        if event.modifiers() & Qt.ControlModifier:
+            super().wheelEvent(event)
+            return
+        bar = self.verticalScrollBar()
+        pixels = event.pixelDelta().y()
+        if pixels:   # 터치패드: 움직인 만큼의 절반
+            move = pixels / 2
+        else:        # 마우스 휠: 한 칸(120) = 기본 이동량 × 줄 수 의 절반
+            move = event.angleDelta().y() / 120 * bar.singleStep() * QApplication.wheelScrollLines() / 2
+        bar.setValue(bar.value() - round(move))
+        event.accept()
 
     def thumb_box(self, row: int) -> QRect:
         width = THUMB_WIDTH[self.size_name]

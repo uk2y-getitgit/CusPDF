@@ -5,6 +5,7 @@
 실제 PDF는 저장할 때 한 번에 만든다 (CLAUDE.md 7-6 규칙 적용).
 """
 
+import hashlib
 import itertools
 import os
 from dataclasses import dataclass, field, replace
@@ -65,6 +66,28 @@ class Source:
     kind: str               # 파일 종류 꼬리표: 본문/hwp/xlsx/docx/pdf/jpg/간지/사진대지
     path: Path | None = None  # 원래 파일 위치 (변환한 파일이면 변환 전 파일)
     origin_pages: list[int] | None = None  # 복사본 쪽 → 원래 파일의 몇 번째 쪽 (페이지 교체용)
+    fingerprint: dict | None = None  # 변환할 때 원본 파일의 크기·수정 시각·지문 (바뀐 원본 찾기용, hwp만)
+    total_pages: int | None = None   # 변환할 때 원본 파일 전체 쪽 수 (hwp만)
+
+    def derived(self, doc: pymupdf.Document, origin_pages: list[int]) -> "Source":
+        """이 원본에서 나온 복사본 (글자 수정·용지 크기 등). 원본 정보는 그대로 물려받는다."""
+        return Source(doc, self.name, self.kind, self.path, origin_pages, self.fingerprint, self.total_pages)
+
+
+def file_fingerprint(path: Path) -> dict | None:
+    """원본 파일이 바뀌었는지 알아보기 위한 크기·수정 시각·지문(sha256)."""
+    try:
+        stat = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return {"size": stat.st_size, "mtime": stat.st_mtime, "sha256": digest}
+
+
+def is_hwp(source: "Source | None") -> bool:
+    """hwp에서 변환해 온 쪽인지 (바뀐 원본 다시 넣기 대상)."""
+    return bool(source and source.kind == "hwp" and source.path
+                and source.path.suffix.lower() in (".hwp", ".hwpx"))
 
 
 @dataclass(frozen=True)
@@ -75,6 +98,35 @@ class PageRef:
     blank_size: tuple[float, float] = A4
     uid: int = field(default_factory=lambda: next(_uid))  # 같은 쪽을 두 번 넣어도 구별
     marks: tuple[tuple[float, float, float, float], ...] = ()  # 글자 수정한 곳 (회전 전 좌표, 화면 표시용)
+    edits: tuple[tuple[str, str], ...] = ()  # 글자 수정 내역 (고치기 전, 고친 뒤)
+
+
+@dataclass
+class HwpBlock:
+    """보고서 안에서 원본 hwp 하나에서 온 쪽들."""
+    path: Path
+    name: str
+    rows: list[int]                 # 보고서 쪽 번호들 (0부터)
+    full: bool                      # 원본의 모든 쪽이 들어 있는지 → 장 전체 교체
+    total: int | None               # 변환할 때 원본 쪽 수
+    originals: list[int]            # 들어 있는 원본 쪽 번호들 (0부터)
+    scattered: bool                 # 보고서 안에서 쪽들이 떨어져 있는지
+    edits: list[tuple[int, str, str]]  # (보고서 쪽, 고치기 전, 고친 뒤) — 교체하면 사라진다
+    fingerprint: dict | None        # 가장 최근 변환 때의 원본 지문
+
+    def changed(self) -> bool | None:
+        """원본이 바뀌었으면 True, 그대로면 False, 파일이 없거나 비교할 수 없으면 None."""
+        known = self.fingerprint
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return None
+        if not known:
+            return None
+        if stat.st_size == known["size"] and abs(stat.st_mtime - known["mtime"]) < 0.01:
+            return False
+        now = file_fingerprint(self.path)   # 시각만 바뀐 경우를 걸러내려 내용 지문까지 비교
+        return now is not None and now["sha256"] != known["sha256"]
 
 
 def load_source(path: str | Path, kind: str, name: str | None = None,
@@ -96,13 +148,18 @@ def load_source(path: str | Path, kind: str, name: str | None = None,
     if doc.page_count == 0:
         doc.close()
         raise OpenError(f"{shown} 파일에는 쪽이 하나도 없어요.")
-    return Source(doc, shown, kind, original or path)
+    source = Source(doc, shown, kind, original or path)
+    if is_hwp(source):
+        source.fingerprint = file_fingerprint(source.path)
+        source.total_pages = doc.page_count
+    return source
 
 
 class PdfDocument:
     def __init__(self, name: str = "새 보고서", path: Path | None = None):
         self.name = name
         self.path = path            # 처음 연 PDF (새 보고서면 None)
+        self.project_path: Path | None = None  # 편집 기록(.cuspdf) 파일 (열었거나 저장했을 때)
         self.pages: list[PageRef] = []
         self.sources: list[Source] = []
         self.modified = False
@@ -112,6 +169,12 @@ class PdfDocument:
         self._group_recorded = False
         self.page_numbers: PageNumbers | None = None   # 쪽번호 (기본은 꺼짐)
         self.finish_done: set[str] = set()             # 마무리 사이드바에서 끝낸 단계
+        self.finish_notes: dict[str, str] = {}         # 끝낸 단계에서 한 일 (사이드바에 보여줌)
+
+    def finish(self, key: str, note: str) -> None:
+        """마무리 단계를 끝냈다고 기록한다. note는 사이드바에 '한 일'로 보인다."""
+        self.finish_done.add(key)
+        self.finish_notes[key] = note
 
     @classmethod
     def open(cls, path: str | Path) -> "PdfDocument":
@@ -219,7 +282,7 @@ class PdfDocument:
         ref = self.pages[index]
         copy = pymupdf.open()
         copy.insert_pdf(ref.source.doc, from_page=ref.index, to_page=ref.index)
-        return Source(copy, ref.source.name, ref.source.kind, ref.source.path, [self.original_page(index)])
+        return ref.source.derived(copy, [self.original_page(index)])
 
     def visible_rect(self, index: int, rect, view_rotation: int = 0) -> QRectF:
         """'회전 전' 좌표의 영역 → 보이는 방향 pt."""
@@ -229,7 +292,13 @@ class PdfDocument:
                           scale: float = 3.0) -> tuple[QImage, QImage | None, str]:
         """수정 전/후 미리보기 그림 (고른 글자 주변만)과, 적용할 수 없으면 그 이유."""
         ref = self.pages[index]
-        clip = pymupdf.Rect(selection.rect) + (-40, -8, 40, 8)
+        target = pymupdf.Rect(selection.rect)
+        clip = target + (-40, -8, 40, 8)
+        # 양 끝에 걸친 낱말은 통째로 넣어 글자가 반쯤 잘려 보이지 않게 (같은 줄의 낱말만)
+        for w in ref.source.doc[ref.index].get_text("words"):   # clip을 주면 걸친 낱말이 잘려 나온다
+            word = pymupdf.Rect(w[:4])
+            if word.intersects(clip) and word.y1 > target.y0 and word.y0 < target.y1:
+                clip.x0, clip.x1 = min(clip.x0, word.x0 - 2), max(clip.x1, word.x1 + 2)
         matrix = pymupdf.Matrix(scale, scale)
         before = _to_image(ref.source.doc[ref.index].get_pixmap(matrix=matrix, clip=clip, alpha=False))
         copy = self._page_copy(index)
@@ -239,6 +308,17 @@ class PdfDocument:
             return before, None, str(error)
         return before, _to_image(copy.doc[0].get_pixmap(matrix=matrix, clip=clip, alpha=False)), ""
 
+    def occurrence(self, index: int, selection) -> tuple[int, int]:
+        """고른 글자가 이 쪽에서 위에서부터 몇 번째로 나오는지와 모두 몇 곳인지 (원본 hwp에서 같은 자리 찾기용)."""
+        ref = self.pages[index]
+        hits = ref.source.doc[ref.index].search_for(selection.text)
+        if not hits:
+            return 0, 0
+        hits.sort(key=lambda r: (round(r.y0), r.x0))
+        target = pymupdf.Rect(selection.rect)
+        nearest = min(range(len(hits)), key=lambda i: abs(hits[i].x0 - target.x0) + abs(hits[i].y0 - target.y0))
+        return nearest, len(hits)
+
     def apply_text_edit(self, index: int, selection, new_text: str, font_path: str) -> None:
         """글자를 고친다. 실패하면 EditError (보고서는 바뀌지 않음)."""
         ref = self.pages[index]
@@ -247,7 +327,8 @@ class PdfDocument:
         self._record(f"{index + 1}쪽 글자 수정")
         self.sources.append(copy)
         mark = tuple(selection.rect)
-        self.pages[index] = PageRef(copy, 0, ref.rotation, marks=ref.marks + (mark,))
+        self.pages[index] = PageRef(copy, 0, ref.rotation, marks=ref.marks + (mark,),
+                                    edits=ref.edits + ((selection.text, new_text),))
 
     # ---------- 마무리 (3단계) ----------
     def replace_page(self, index: int, source: Source, page: int, label: str = "페이지 교체") -> None:
@@ -313,13 +394,20 @@ class PdfDocument:
         if not changed:
             return []
         self._record(label)
-        if made:
-            source = Source(out, "용지 크기", "", None, [self.original_page(i) for i, _ in made])
-            self.sources.append(source)
+        # 원래 파일마다 따로 복사본을 만들어 이름·종류·원본 정보가 섞이지 않게 한다
+        by_parent: dict[int, list[tuple[int, int]]] = {}
         for i, k in made:
-            ref = self.pages[i]
-            source.kind, source.name, source.path = ref.source.kind, ref.source.name, ref.source.path
-            self.pages[i] = PageRef(source, k)
+            by_parent.setdefault(id(self.pages[i].source), []).append((i, k))
+        for group in by_parent.values():
+            parent = self.pages[group[0][0]].source
+            part = pymupdf.open()
+            for _, k in group:
+                part.insert_pdf(out, from_page=k, to_page=k)
+            source = parent.derived(part, [self.original_page(i) for i, _ in group])
+            self.sources.append(source)
+            for n, (i, _) in enumerate(group):
+                ref = self.pages[i]
+                self.pages[i] = PageRef(source, n, edits=ref.edits)  # 수정 표시 위치는 크기가 바뀌어 버린다
         for i, size in blanks.items():
             self.pages[i] = replace(self.pages[i], blank_size=size, rotation=0)
         return changed
@@ -331,6 +419,90 @@ class PdfDocument:
             name = paper_name(*self.page_size(i))
             result[name] = result.get(name, 0) + 1
         return result
+
+    # ---------- 바뀐 원본 다시 넣기 (4단계) ----------
+    def hwp_paths(self) -> list[Path]:
+        """보고서에 쪽이 들어 있는 hwp 원본 파일들 (처음 나오는 순서)."""
+        seen: dict[Path, None] = {}
+        for ref in self.pages:
+            if is_hwp(ref.source):
+                seen.setdefault(ref.source.path, None)
+        return list(seen)
+
+    def hwp_block(self, path: Path) -> "HwpBlock":
+        """원본 hwp 하나에서 온 쪽들의 상태: 모든 쪽이 들어 있는지, 흩어졌는지, 글자 수정이 있는지."""
+        rows = [i for i, ref in enumerate(self.pages) if is_hwp(ref.source) and ref.source.path == path]
+        sources = [self.pages[i].source for i in rows]
+        totals = [s.total_pages for s in sources if s.total_pages]
+        total = max(totals) if totals else None
+        prints = [s.fingerprint for s in sources if s.fingerprint]
+        fingerprint = max(prints, key=lambda f: f["mtime"]) if prints else None
+        originals = {self.original_page(i) for i in rows}
+        full = bool(total) and originals >= set(range(total))
+        scattered = bool(rows) and rows[-1] - rows[0] + 1 != len(rows)
+        edits = [(i, old, new) for i in rows for old, new in self.pages[i].edits]
+        return HwpBlock(path, sources[0].name if sources else path.name, rows, full, total,
+                        sorted(originals), scattered, edits, fingerprint)
+
+    def refresh_hwp(self, path: Path, source: Source) -> tuple[list[int], list[str]]:
+        """원본 hwp를 다시 변환한 source로 그 hwp에서 온 쪽들을 바꿔 끼운다.
+        모든 쪽이 들어 있으면 장 전체를 통째로(쪽 수가 바뀌어도 됨), 일부만 있으면 같은 번호 쪽만.
+        바꾼 쪽 번호들과 사용자에게 알릴 문장들을 돌려준다."""
+        block = self.hwp_block(path)
+        if not block.rows:
+            return [], []
+        name, new_total = block.name, source.doc.page_count
+        notes: list[str] = []
+        rotation = {self.original_page(i): self.pages[i].rotation for i in block.rows}
+        self._record(f"{name} 다시 넣기")
+        self.sources.append(source)
+        if block.full:
+            drop = set(block.rows)
+            at = block.rows[0]
+            kept = [p for i, p in enumerate(self.pages) if i not in drop]
+            new = [PageRef(source, k, rotation.get(k, 0)) for k in range(new_total)]
+            self.pages = kept[:at] + new + kept[at:]
+            fresh = list(range(at, at + new_total))
+            if block.scattered:
+                notes.append(f"{name}: 쪽들이 여러 곳에 흩어져 있어서 {at + 1}쪽 자리에 모아 넣었어요.")
+            if block.total and new_total != block.total:
+                notes.append(f"{name}: {block.total}쪽 → {new_total}쪽으로 바뀌었어요.")
+            return fresh, notes
+        fresh = []
+        for i in block.rows:
+            k = self.original_page(i)
+            if k >= new_total:
+                notes.append(f"{name}에는 이제 {k + 1}쪽이 없어서 {i + 1}쪽은 바꾸지 못했어요.")
+                continue
+            self.pages[i] = PageRef(source, k, self.pages[i].rotation)
+            fresh.append(i)
+        if block.total and new_total != block.total:
+            notes.append(f"{name}의 쪽 수가 {block.total}쪽 → {new_total}쪽으로 바뀌었어요. "
+                         "일부 쪽만 넣은 파일이라 같은 번호 쪽으로 바꿨는데, 내용이 밀렸을 수 있으니 확인해주세요.")
+        return fresh, notes
+
+    def relink(self, old: Path, new: Path) -> None:
+        """옮겨진 원본 파일을 새 위치로 다시 연결한다 (되돌리기 기록 안의 쪽들도 같이)."""
+        all_pages = [self.pages] + [pages for pages, *_ in self._undo + self._redo]
+        for source in {id(r.source): r.source for pages in all_pages for r in pages if r.source}.values():
+            if source.path == old:
+                source.path = new
+        for source in self.sources:
+            if source.path == old:
+                source.path = new
+        self.modified = True
+
+    def update_fingerprint(self, path: Path) -> None:
+        """이 프로그램이 원본 hwp를 직접 고친 뒤(글자 수정 연동): PDF와 원본이 같으므로 '바뀐 원본'으로 보지 않게."""
+        now = file_fingerprint(path)
+        if not now:
+            return
+        all_pages = [self.pages] + [pages for pages, *_ in self._undo + self._redo]
+        found = {id(r.source): r.source for pages in all_pages for r in pages if r.source}
+        for source in [*found.values(), *self.sources]:
+            if is_hwp(source) and source.path == path:
+                source.fingerprint = now
+        self.modified = True
 
     def set_page_numbers(self, numbers: "PageNumbers | None") -> None:
         self.page_numbers = numbers
@@ -466,6 +638,10 @@ class PdfDocument:
         finally:
             if temp.exists():
                 temp.unlink()
+        self.mark_saved()
+
+    def mark_saved(self) -> None:
+        """PDF나 편집 기록을 저장한 뒤: '저장하지 않은 변경' 표시를 끈다."""
         self.modified = False
         # 저장한 상태에서 되돌리기를 하면 다시 '변경 있음'이 되도록
         self._undo = [(p, label, True) for p, label, _ in self._undo]

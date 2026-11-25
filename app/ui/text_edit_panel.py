@@ -75,6 +75,14 @@ class TextEditPanel(QWidget):
         self.error.setObjectName("warningText")
         self.error.setWordWrap(True)
 
+        # 원본 hwp에도 고치기 (hwp에서 온 쪽일 때만 보임). 고치기 전 원본 옆 '백업' 폴더에 사본을 남긴다
+        self.sync_hwp = QCheckBox("원본 hwp에도 똑같이 고치기")
+        self.sync_hwp.setChecked(True)
+        self.sync_note = QLabel("")
+        self.sync_note.setProperty("text_role", "sub")
+        self.sync_note.setContentsMargins(24, 0, 0, 0)   # 체크 칸 글자와 줄을 맞춘다
+        self.sync_note.setWordWrap(True)
+
         buttons = QHBoxLayout()
         self.cancel_button = button("취소")
         self.apply_button = button("적용", tooltip="Enter")
@@ -83,7 +91,7 @@ class TextEditPanel(QWidget):
         buttons.addWidget(self.apply_button, 1)
 
         for w in (self.original, self.style_info, font_label, self.font_box, self.font_warning,
-                  self.remember_font, new_label, self.new_text, preview_note):
+                  self.remember_font, new_label, self.new_text, preview_note, self.sync_hwp, self.sync_note):
             body.addWidget(w)
         body.addWidget(self.error)
         body.addLayout(buttons)
@@ -110,7 +118,9 @@ class TextEditPanel(QWidget):
         self.body.hide()
         self.hint.setText(hint or "고칠 글자 주위를 드래그해서 감싸세요. 한 줄 안에서만 고를 수 있어요.")
 
-    def show_selection(self, selection: Selection, font_path: str | None, note: str = "") -> None:
+    def show_selection(self, selection: Selection, font_path: str | None, note: str = "",
+                       hwp_name: str = "") -> None:
+        """hwp_name: 이 쪽을 만든 원본 hwp 파일 이름 (hwp에서 온 쪽이 아니면 빈 문자열)."""
         self._load_fonts()
         self.selection = selection
         self.hint.setText(note or "새 글자를 입력하고 미리보기를 확인한 뒤 [적용]을 누르세요.")
@@ -135,6 +145,15 @@ class TextEditPanel(QWidget):
             self.remember_font.setChecked(True)
             self.remember_font.show()
         self.font_box.blockSignals(False)
+        self.sync_hwp.setVisible(bool(hwp_name))
+        self.sync_note.setVisible(bool(hwp_name))
+        metrics = self.sync_note.fontMetrics()
+        self.sync_note.setText(f"{metrics.elidedText(hwp_name, Qt.ElideMiddle, 200)}에도 고쳐요. "
+                               "고치기 전 파일은 '백업' 폴더에 남아요")
+        tip = (f"{hwp_name}에서 같은 쪽의 '{selection.text}'을(를) 찾아 똑같이 고쳐요.\n"
+               "고치기 전 파일은 원본 옆 '백업' 폴더에 남겨요.\n되돌리기(Ctrl+Z)는 PDF만 돌려요.")
+        self.sync_hwp.setToolTip(tip)
+        self.sync_note.setToolTip(tip)
         self.error.hide()
         self.new_text.setText(selection.text)
         self.new_text.selectAll()

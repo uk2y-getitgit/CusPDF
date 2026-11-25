@@ -53,6 +53,7 @@ SIZE = {
     "thumbnail_panel": 232,
     "side_panel": 240,           # 옆 창
     "finish_panel": 360,         # 마무리 사이드바
+    "viewer_footer": 56,         # 뷰어 아래 고정 줄 (선택 막대·보기 막대)
 }
 
 # 사용 불가 상태는 흐리게 40%
@@ -184,6 +185,10 @@ QToolButton[role="flat"]:checked {{
 }}
 #viewer {{
     background: {c['viewer']};
+}}
+#viewerFooter {{
+    background: {c['viewer']};
+    border-top: 1px solid {c['line']};
 }}
 #pageView, #pageView > QWidget {{
     background: {c['viewer']};
@@ -446,6 +451,10 @@ QLabel[text_role="title"] {{
 QLabel[text_role="sub"] {{
     font-size: 12px;
     color: {c['text_sub']};
+}}
+QLabel[text_role="done"] {{
+    font-size: 12px;
+    color: {c['success']};
 }}
 QLabel[text_role="section"] {{
     font-weight: 500;

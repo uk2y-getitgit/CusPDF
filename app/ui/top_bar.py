@@ -44,7 +44,7 @@ class TopBar(QWidget):
         self._stack.addWidget(self._build_edit_bar())
 
         # ---- 왼쪽: 열기, 파일 이름, 저장 상태, 되돌리기/다시 실행
-        self.open_button = button("열기", "open", tooltip="PDF 열기 (Ctrl+O)")
+        self.open_button = button("열기", "open", tooltip="PDF 또는 편집 기록(.cuspdf) 열기 (Ctrl+O)")
         self.file_name = QLabel("열린 파일 없음")
         self.file_name.setProperty("text_role", "title")
         self.save_state = QLabel("")
@@ -200,6 +200,7 @@ class TopBar(QWidget):
         self.recent_menu = floating_menu(menu, "최근 파일")
         menu.addMenu(self.recent_menu)
         add("save_as", "다른 이름으로 저장", "Ctrl+Shift+S")
+        add("save_project", "편집 기록 저장 (.cuspdf)")
         add("open_folder", "원본 폴더 열기")
 
         menu_heading(menu, "페이지")
@@ -221,6 +222,7 @@ class TopBar(QWidget):
         add("office_status", "한글·오피스 연결 상태")
         add("save_folder", "저장 기본 폴더")
         add("auto_sort", "파일 이름 번호 순 자동 정렬").setCheckable(True)
+        add("associate", ".cuspdf 파일을 이 프로그램으로 열기")
 
         menu_heading(menu, "도움말")
         add("manual", "사용설명서", "F1").setEnabled(False)       # 마지막에 만든다

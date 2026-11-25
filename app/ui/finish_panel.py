@@ -1,7 +1,8 @@
-"""마무리 사이드바 (오른쪽, 너비 약 360): 위에서부터 차례로 진행한다 (CLAUDE.md 3단계, 5-4).
+"""마무리 사이드바 (오른쪽, 너비 약 360): 필요한 단계만 골라 연다 (CLAUDE.md 3단계, 5-4).
 
-1. 순서 정렬(프리셋)  2. 사진 대지  3. 간지  4. 쪽번호  5. 페이지 교체
-끝난 단계는 초록 체크, 지금 할 단계는 노란 동그라미와 연한 노란 배경.
+1. 순서 정렬(프리셋)  2. 사진 대지  3. 간지  4. 쪽번호  5. 바뀐 원본 다시 넣기  6. 페이지 교체
+순서를 강요하지 않는다 (2026-11-12: 건너뛰기 없이 아무 단계나 눌러 펼침).
+끝난 단계는 초록 체크, 펼친 단계는 노란 동그라미와 연한 노란 배경.
 """
 
 from pathlib import Path
@@ -23,7 +24,8 @@ STEPS = [
     ("photos", "사진 대지", "사진 쪽을 한 쪽에 여러 장씩 모아요"),
     ("dividers", "간지", "첨부 자료 앞에 '첨부 1. ○○' 쪽을 넣어요"),
     ("numbers", "쪽번호", "기본은 꺼져 있어요"),
-    ("replace", "페이지 교체", "고친 hwp 쪽을 다시 변환해 바꿔 끼워요"),
+    ("refresh", "바뀐 원본 다시 넣기", "고친 hwp 파일을 찾아 장째로 바꿔 끼워요"),
+    ("replace", "페이지 교체", "고친 hwp에서 바뀐 쪽만 찾아 바꿔 끼워요"),
 ]
 
 
@@ -64,7 +66,6 @@ class StatusDot(QWidget):
 class Step(QFrame):
     """한 단계: 머리줄(상태·제목·설명)을 누르면 내용이 펼쳐진다."""
     toggled = Signal(str)
-    skip_requested = Signal(str)
 
     def __init__(self, key: str, title: str, summary: str, body: QWidget):
         super().__init__()
@@ -86,8 +87,10 @@ class Step(QFrame):
         texts.setSpacing(0)
         self.title = QLabel(title)
         self.title.setStyleSheet("font-weight: 600;")
+        self.default_summary = summary
         self.summary = QLabel(summary)
         self.summary.setProperty("text_role", "sub")
+        self.summary.setWordWrap(True)
         texts.addWidget(self.title)
         texts.addWidget(self.summary)
         head_layout.addWidget(self.dot)
@@ -96,17 +99,17 @@ class Step(QFrame):
         head.clicked.connect(lambda: self.toggled.emit(self.key))
 
         self.body = body
-        skip = QPushButton("이 단계 건너뛰기")
-        skip.setObjectName("linkButton")
-        skip.setCursor(Qt.PointingHandCursor)
-        skip.clicked.connect(lambda: self.skip_requested.emit(self.key))
-        self.skip = skip
         layout.addWidget(head)
         layout.addWidget(body)
-        layout.addWidget(skip, 0, Qt.AlignRight)
         self.set_open(False)
 
-    def set_state(self, state: str) -> None:
+    def set_state(self, state: str, note: str = "") -> None:
+        """note: 끝낸 단계에서 한 일. 있으면 설명 대신 초록 글자로 보여준다."""
+        done = state == "done"
+        self.summary.setText((note or "끝냈어요") if done else self.default_summary)
+        self.summary.setProperty("text_role", "done" if done else "sub")
+        self.summary.style().unpolish(self.summary)
+        self.summary.style().polish(self.summary)
         self.dot.set_state(state)
         self.setProperty("state", state)
         self.style().unpolish(self)
@@ -114,7 +117,6 @@ class Step(QFrame):
 
     def set_open(self, open_: bool) -> None:
         self.body.setVisible(open_)
-        self.skip.setVisible(open_)
 
 
 class FinishPanel(QWidget):
@@ -127,6 +129,7 @@ class FinishPanel(QWidget):
     dividers_requested = Signal(list)             # [(묶음 첫 쪽, 간지 제목)]
     page_numbers_changed = Signal(object)         # PageNumbers 또는 None
     replace_requested = Signal()
+    refresh_requested = Signal()
     step_done = Signal(str)
 
     def __init__(self, parent: QWidget | None = None):
@@ -147,10 +150,10 @@ class FinishPanel(QWidget):
         close.clicked.connect(self.closed)
         head.addWidget(title, 1)
         head.addWidget(close)
-        lead = QLabel("위에서부터 차례로 하면 가장 깔끔해요. 필요 없는 단계는 건너뛰세요.")
+        lead = QLabel("필요한 단계만 눌러서 쓰세요. 여러 단계를 할 때는 위에서부터 하면 깔끔해요.")
         lead.setProperty("text_role", "sub")
         lead.setWordWrap(True)
-        lead.setContentsMargins(16, 0, 16, 8)
+        lead.setContentsMargins(16, 0, 24, 8)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -162,12 +165,12 @@ class FinishPanel(QWidget):
         scroll.setWidget(holder)
 
         bodies = {"order": self._order_body(), "photos": self._photos_body(), "dividers": self._dividers_body(),
-                  "numbers": self._numbers_body(), "replace": self._replace_body()}
+                  "numbers": self._numbers_body(), "refresh": self._refresh_body(),
+                  "replace": self._replace_body()}
         self.steps: dict[str, Step] = {}
         for key, name, summary in STEPS:
             step = Step(key, name, summary, bodies[key])
             step.toggled.connect(self._toggle)
-            step.skip_requested.connect(self.step_done)
             self.steps[key] = step
             self.steps_layout.addWidget(step)
         self.steps_layout.addStretch(1)
@@ -330,13 +333,33 @@ class FinishPanel(QWidget):
             box.toggled.connect(lambda *_: self._numbers_changed())
         return body
 
+    def _refresh_body(self) -> QWidget:
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(32, 0, 0, 0)
+        lay.setSpacing(6)
+        self.refresh_info = QLabel("")
+        self.refresh_info.setWordWrap(True)
+        text = QLabel("원본 hwp를 고친 뒤 누르세요. 보고서에 들어 있는 hwp 중 바뀐 파일을 찾아 보여줘요. "
+                      "장의 모든 쪽이 들어 있으면 장 전체를, 일부 쪽만 있으면 같은 번호 쪽만 바꿔요.")
+        text.setProperty("text_role", "sub")
+        text.setWordWrap(True)
+        self.refresh_button = button("바뀐 원본 찾기", "replace")
+        self.refresh_button.setProperty("size", "panel")
+        self.refresh_button.clicked.connect(self.refresh_requested)
+        lay.addWidget(self.refresh_info)
+        lay.addWidget(text)
+        lay.addWidget(self.refresh_button)
+        return body
+
     def _replace_body(self) -> QWidget:
         body = QWidget()
         lay = QVBoxLayout(body)
         lay.setContentsMargins(32, 0, 0, 0)
         lay.setSpacing(6)
-        text = QLabel("원본 hwp에서 고친 뒤, 바꿀 쪽을 왼쪽 썸네일에서 고르고 아래 버튼을 누르세요. "
-                      "원본 hwp의 같은 쪽만 다시 변환해 바꿔 끼워요.\n첨부 쪽은 원본 파일에서 고친 뒤 다시 넣어주세요.")
+        text = QLabel("원본 hwp에서 고친 뒤, 그 장의 쪽을 왼쪽 썸네일에서 하나 이상 고르고 아래 버튼을 누르세요. "
+                      "원본 전체를 다시 변환해 한 쪽씩 비교하고, 바뀐 쪽을 전/후 그림으로 보여줘요. "
+                      "체크한 쪽만 바꿔 끼워요.\n첨부 쪽은 원본 파일에서 고친 뒤 다시 넣어주세요.")
         text.setProperty("text_role", "sub")
         text.setWordWrap(True)
         self.replace_button = button("고른 쪽 교체", "replace")
@@ -420,24 +443,27 @@ class FinishPanel(QWidget):
         self.numbers_on.blockSignals(False)
         self.numbers_options.setEnabled(numbers is not None)
         self.numbers_warning.setVisible(numbers is not None)
+        # 바뀐 원본
+        hwp_count = len(document.hwp_paths()) if document else 0
+        self.refresh_info.setText(f"보고서에 들어 있는 hwp 파일 {hwp_count}개" if hwp_count
+                                  else "hwp에서 변환해 넣은 쪽이 없어요.")
+        self.refresh_button.setEnabled(bool(hwp_count))
         # 교체
         self.replace_button.setEnabled(selected_count > 0)
         self._update_states()
 
     def _update_states(self) -> None:
+        """끝난 단계는 초록 체크, 펼친 단계는 노란 표시. 저절로 다음 단계를 열지 않는다."""
         done = self.document.finish_done if self.document else set()
-        current = next((key for key, *_ in STEPS if key not in done), None)
+        notes = self.document.finish_notes if self.document else {}
         for key, step in self.steps.items():
-            step.set_state("done" if key in done else "current" if key == current else "todo")
-        if self.open_key is None or self.open_key in done:
-            self.open_key = current
-        for key, step in self.steps.items():
+            note = notes.get(key, "끝냈어요") if key in done else ""
+            step.set_state("done" if key in done else "current" if key == self.open_key else "todo", note)
             step.set_open(key == self.open_key)
 
     def _toggle(self, key: str) -> None:
         self.open_key = None if self.open_key == key else key
-        for k, step in self.steps.items():
-            step.set_open(k == self.open_key)
+        self._update_states()
 
     # ================================================================ 요청
     def _request_photo_sheet(self) -> None:

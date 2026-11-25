@@ -58,6 +58,21 @@ def run(source_dir: str, out_dir: str) -> int:
             target = out / "selftest_결과.pdf"
             doc.save(target)
             log(f"저장 {target.name} {target.stat().st_size // 1024}KB")
+            from app.pdf.project import load_project, save_project
+            project = target.with_suffix(".cuspdf")
+            save_project(doc, project)
+            again = load_project(project)
+            same = again.page_count == doc.page_count and again.pages[0].rotation == doc.pages[0].rotation
+            ok &= same
+            log(f"편집 기록 {project.name} {project.stat().st_size // 1024}KB, 다시 열기 {'같음' if same else '다름'}, "
+                f"hwp 원본 {len(again.hwp_paths())}개")
+            # 페이지 교체 비교: 같은 변환 결과끼리 비교하면 바뀐 쪽이 없어야 한다
+            from app.pdf.compare import compare_file
+            for path in doc.hwp_paths():
+                same_src = next(r.source for r in doc.pages if r.source and r.source.path == path)
+                diff = compare_file(doc, path, same_src, [])
+                ok &= not diff.changed
+                log(f"  비교 {path.name}: {len(diff.pages)}쪽 중 바뀐 쪽 {len(diff.changed)}개")
     except Exception:
         ok = False
         log("오류:\n" + traceback.format_exc())

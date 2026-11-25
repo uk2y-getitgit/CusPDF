@@ -1,18 +1,19 @@
-"""PDF 뷰어(가운데): 회색 바탕 + 떠 있는 막대들 (5-3).
+"""PDF 뷰어(가운데): 회색 바탕 + 아래 고정 줄 (5-3).
 
-- 오른쪽 아래: 보기 막대 [보기 방식 ▾] | [−] 100% [+] | [쪽 맞춤]
-- 아래 가운데: 선택 막대 (쪽을 골랐을 때만)
-- 왼쪽 아래: 변환 진행 카드 (파일 넣는 중에만)
+- 아래 고정 줄 오른쪽: 보기 막대 [보기 방식 ▾] | [−] 100% [+] | [쪽 맞춤]
+- 아래 고정 줄 왼쪽: 선택 막대 (쪽을 골랐을 때만). 종이를 가리지 않게 따로 자리를 둔다 (2026-11-12 요청)
+- 종이 영역 왼쪽 아래(떠 있음): 변환 진행 카드 (파일 넣는 중에만)
 """
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QStackedLayout, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QStackedLayout, QToolButton, QVBoxLayout, QWidget
 
 from app.pdf.document import PdfDocument
 from app.ui.icons import icon
 from app.ui.overlays import EditPreview, ProgressCard, SelectionBar
 from app.ui.page_view import FIT_PAGE, FIT_WIDTH, LAYOUTS, ZOOM_MAX, ZOOM_MIN, PageView
-from app.ui.theme import SIZE
+from app.ui.theme import COLOR, FILE_TAG_COLOR, SIZE
 from app.ui.widgets import icon_button, vline
 
 
@@ -78,35 +79,109 @@ class ViewBar(QWidget):
         self.fit_page_button.setChecked(fit_page)
 
 
+class DropZone(QWidget):
+    """빈 화면 가운데의 '여기에 놓으세요' 자리: 점선 테두리, 넣을 수 있는 파일 종류 꼬리표.
+    파일을 창 위로 끌고 오면 연한 파랑 바탕과 파란 점선으로 바뀐다."""
+    KINDS = [("hwp", "hwp"), ("엑셀", "xlsx"), ("워드", "docx"), ("PDF", "pdf"), ("사진", "jpg")]
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.active = False
+        self.setFixedSize(480, 280)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 32, 32, 32)
+        lay.setSpacing(SIZE["space"])
+        self.icon = QLabel()
+        self.icon.setAlignment(Qt.AlignCenter)
+        self.title = QLabel("여기에 파일을 놓으세요")
+        self.title.setProperty("text_role", "title")
+        self.hint = QLabel("파일 이름 앞 번호 순서대로 PDF로 바꿔 합쳐요.\n"
+                           "위쪽 [열기]로 PDF·편집 기록을, 왼쪽 [파일 넣기]로 파일을 골라도 돼요.")
+        self.hint.setProperty("text_role", "sub")
+        for label in (self.title, self.hint):
+            label.setAlignment(Qt.AlignCenter)
+        tags = QHBoxLayout()
+        tags.setSpacing(6)
+        tags.addStretch(1)
+        for text, kind in self.KINDS:
+            tag = QLabel(text)
+            tag.setAlignment(Qt.AlignCenter)
+            tag.setStyleSheet(f"background: {FILE_TAG_COLOR[kind]}; color: white; border-radius: 4px;"
+                              "padding: 2px 8px; font-size: 12px; font-weight: 500;")
+            tags.addWidget(tag)
+        tags.addStretch(1)
+        lay.addStretch(1)
+        lay.addWidget(self.icon)
+        lay.addSpacing(4)
+        lay.addWidget(self.title)
+        lay.addWidget(self.hint)
+        lay.addSpacing(8)
+        lay.addLayout(tags)
+        lay.addStretch(1)
+        self.set_active(False)
+
+    def set_active(self, active: bool) -> None:
+        self.active = active
+        self.icon.setPixmap(icon("import_pages", COLOR["primary"] if active else COLOR["text_sub"], 32).pixmap(32, 32))
+        self.title.setText("놓으면 바로 넣어요" if active else "여기에 파일을 놓으세요")
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        color = QColor(COLOR["primary"] if self.active else COLOR["text_sub"])
+        if not self.active:
+            color.setAlphaF(0.45)
+        pen = QPen(color, 1.5, Qt.CustomDashLine)
+        pen.setDashPattern([6, 4])
+        p.setPen(pen)
+        p.setBrush(QColor(COLOR["primary_soft"] if self.active else COLOR["white"]))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), SIZE["radius_float"], SIZE["radius_float"])
+
+
 class Viewer(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("viewer")
         self.setAttribute(Qt.WA_StyledBackground)
 
-        # 문서가 없을 때 안내
+        # 문서가 없을 때: 파일을 놓을 자리 (끌어 오면 파랗게 바뀐다)
         empty = QWidget()
-        title = QLabel("PDF를 열거나 파일을 넣어주세요")
-        title.setProperty("text_role", "title")
-        hint = QLabel("위쪽 [열기]로 PDF를 열거나, 왼쪽 [파일 넣기]로 hwp·엑셀·워드·사진·PDF를 넣으세요.\n"
-                      "파일을 이 창에 끌어다 놓아도 돼요.")
-        hint.setProperty("text_role", "sub")
-        for label in (title, hint):
-            label.setAlignment(Qt.AlignCenter)
+        self.drop_zone = DropZone()
         empty_layout = QVBoxLayout(empty)
+        empty_layout.setContentsMargins(4 * SIZE["space"], 4 * SIZE["space"], 4 * SIZE["space"], 4 * SIZE["space"])
         empty_layout.addStretch(1)
-        empty_layout.addWidget(title)
-        empty_layout.addSpacing(SIZE["space"])
-        empty_layout.addWidget(hint)
+        empty_layout.addWidget(self.drop_zone, 0, Qt.AlignHCenter)
         empty_layout.addStretch(1)
 
         self.page_view = PageView()
-        self._stack = QStackedLayout(self)
+        pages = QWidget()
+        self._stack = QStackedLayout(pages)
         self._stack.addWidget(empty)
         self._stack.addWidget(self.page_view)
 
-        self.view_bar = ViewBar(self)
-        self.selection_bar = SelectionBar(self)
+        # 아래 고정 줄: 선택 막대(왼쪽)와 보기 막대(오른쪽)가 종이를 가리지 않게 따로 자리를 둔다
+        footer = QWidget()
+        footer.setObjectName("viewerFooter")
+        footer.setAttribute(Qt.WA_StyledBackground)
+        footer.setFixedHeight(SIZE["viewer_footer"])
+        self.view_bar = ViewBar()
+        self.selection_bar = SelectionBar()
+        # 폭이 좁아 한 줄에 다 안 들어가면 선택 막대를 윗줄, 보기 막대를 아랫줄로 (_arrange_footer)
+        foot = QGridLayout(footer)
+        foot.setContentsMargins(2 * SIZE["space"], 0, 2 * SIZE["space"], 0)
+        foot.setSpacing(0)
+        foot.setColumnStretch(1, 1)
+        self._footer, self._foot, self._stacked = footer, foot, None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(pages, 1)
+        outer.addWidget(footer)
+        self._pages = pages
+
+        self._arrange_footer()   # 막대들을 바로 고정 줄에 넣는다 (부모 없는 창으로 뜨지 않게)
         self.progress_card = ProgressCard(self)
         self.edit_preview = EditPreview(self)
 
@@ -140,19 +215,33 @@ class Viewer(QWidget):
         view.refresh()
         self.place_overlays()
 
+    def _arrange_footer(self) -> None:
+        sel, bar = self.selection_bar, self.view_bar
+        need = (sel.sizeHint().width() + bar.sizeHint().width() + 5 * SIZE["space"]
+                if sel.isVisibleTo(self) else 0)
+        stacked = need > self.width()
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        foot = self._foot
+        foot.removeWidget(sel)
+        foot.removeWidget(bar)
+        if stacked:
+            foot.addWidget(sel, 0, 0, 1, 3, Qt.AlignLeft | Qt.AlignVCenter)
+            foot.addWidget(bar, 1, 0, 1, 3, Qt.AlignRight | Qt.AlignVCenter)
+        else:
+            foot.addWidget(sel, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+            foot.addWidget(bar, 0, 2, Qt.AlignRight | Qt.AlignVCenter)
+        self._footer.setFixedHeight(SIZE["viewer_footer"] * (2 if stacked else 1) - (8 if stacked else 0))
+
     def place_overlays(self) -> None:
+        """떠 있는 진행 카드만 종이 영역 왼쪽 아래에 놓는다 (선택·보기 막대는 아래 고정 줄에 있음)."""
+        self._arrange_footer()
         margin = 2 * SIZE["space"]
-        w, h = self.width(), self.height()
-        for widget in (self.view_bar, self.selection_bar, self.progress_card):
-            widget.adjustSize()
-        bar = self.view_bar
-        bar.move(w - bar.width() - margin, h - bar.height() - margin)
-        sel = self.selection_bar
-        sel.move((w - sel.width()) // 2, h - sel.height() - margin - (bar.height() + 8 if w < 900 else 0))
         card = self.progress_card
-        card.move(margin, h - card.height() - margin)
-        for widget in (self.progress_card, self.selection_bar, self.view_bar):
-            widget.raise_()
+        card.adjustSize()
+        card.move(margin, self._pages.height() - card.height() - margin)
+        card.raise_()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

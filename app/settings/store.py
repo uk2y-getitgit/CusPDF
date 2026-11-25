@@ -26,6 +26,7 @@ DEFAULTS = {
     "presets": {},                 # 첨부 순서 프리셋: 이름 → 종류 순서
     "current_preset": "기본",
     "font_map": {},                # 글꼴 연결표: PDF 글꼴 이름(정규화) → PC 글꼴 파일
+    "sync_hwp": True,              # 글자 수정 때 원본 hwp에도 똑같이 고치기
 }
 
 
