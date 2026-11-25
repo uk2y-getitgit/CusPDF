@@ -419,6 +419,7 @@ report-pdf-editor/
 18. 4단계 편집 기록(.cuspdf) — ✅ 기능 구현 완료 (2026-11-12: app/pdf/project.py, app/settings/association.py, 자동 점검·실제 hwp 복사본 시험·.exe 자체 점검 통과), 실사용 테스트 대기. 빌드는 `python -m PyInstaller`로 (pyinstaller.exe 실행기가 동작하지 않음)
 19. 실사용 피드백 반영 (2026-11-12) — ✅ 구현 (선택 막대 아래 고정 줄, 마무리 단계 자유 선택, 페이지 교체 바뀐 쪽 자동 찾기, 글자 수정 원본 hwp 연동). 복사본 시험 통과, 실사용 테스트 대기
 20. 배포용 .exe 다시 만들기 — ✅ 완료 (2026-11-17: build_exe.ps1로 빌드, .exe 자체 점검 통과, `build\보고서PDF편집기_2026-11-17.zip` 75MB로 묶음)
+21. 원본 hwp 고치기 오류 수정 + .cuspdf 저장 폴더 (2026-11-25) — ✅ 완료. 한글의 `MovePos`·`Save`에 값을 빠짐없이 넘겨 '매개 변수의 개수가 잘못되었습니다' 오류 해결. .cuspdf로 이어 작업하면 PDF 저장 창이 저장 기본 폴더보다 .cuspdf가 있는 폴더에서 먼저 열림. .exe 다시 빌드·자체 점검 통과, `build\보고서PDF편집기_2026-11-25.zip`
 
 ---
 

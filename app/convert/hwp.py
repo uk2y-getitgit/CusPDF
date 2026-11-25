@@ -116,7 +116,7 @@ def _find_next(hwp, text: str) -> bool:
 
 def _find_pages(hwp, text: str) -> list[int]:
     """문서 처음부터 text를 차례로 찾아 각각 몇 번째 쪽(0부터)에 있는지."""
-    hwp.MovePos(2)   # 문서 처음
+    hwp.MovePos(2, 0, 0)   # 문서 처음 (값 3개를 모두 넘겨야 연결 방식과 상관없이 동작)
     pages, seen = [], set()
     while len(pages) < FIND_LIMIT and _find_next(hwp, text):
         pos = tuple(hwp.GetPos())
@@ -160,14 +160,14 @@ def edit_hwp(src: Path, old: str, new: str, page: int, ordinal: int, count: int,
             saved = backup_file(src) if backup else None
 
             def replace() -> bool:
-                hwp.MovePos(2)
+                hwp.MovePos(2, 0, 0)
                 for _ in range(target + 1):
                     if not _find_next(hwp, old):
                         return False
                 ins = hwp.HParameterSet.HInsertText
                 hwp.HAction.GetDefault("InsertText", ins.HSet)
                 ins.Text = new
-                return bool(hwp.HAction.Execute("InsertText", ins.HSet)) and bool(hwp.Save())
+                return bool(hwp.HAction.Execute("InsertText", ins.HSet)) and bool(hwp.Save(True))   # 값을 꼭 넘긴다 (빠지면 '매개 변수의 개수' 오류)
             if not _call(replace):
                 _call(lambda: hwp.Clear(1))
                 raise ConvertError(f"원본 {src.name}을(를) 고치지 못했어요. 한글에서 직접 고쳐주세요.")

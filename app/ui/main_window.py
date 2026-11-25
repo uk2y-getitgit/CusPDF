@@ -419,9 +419,11 @@ class MainWindow(QMainWindow):
         if not doc or not doc.page_count:
             return False
         folder = self.settings["save_folder"]
-        if doc.project_path:   # 편집 기록에서 이어 작업하면 그 기록과 같은 이름의 PDF로
-            if not (folder and Path(folder).is_dir()):
+        if doc.project_path:   # 편집 기록에서 이어 작업하면 그 기록이 있는 폴더에, 같은 이름의 PDF로
+            if doc.project_path.parent.is_dir():   # 저장 기본 폴더보다 연 폴더를 먼저 (2026-11-25 사용자 요청)
                 folder = str(doc.project_path.parent)
+            elif not (folder and Path(folder).is_dir()):
+                folder = self._start_folder()
             suggested = str(Path(folder) / f"{doc.project_path.stem}.pdf")
         else:
             stem = doc.path.stem if doc.path else "보고서"
