@@ -584,7 +584,7 @@ class MainWindow(QMainWindow):
         self.actions_by_key["delete"].setEnabled(bool(rows))
 
     def _on_thumb_clicked(self, row: int) -> None:
-        self._anchor_row = row
+        self._anchor_row = self.thumbs.anchor_row  # 썸네일과 뷰어가 같은 범위 시작점을 쓴다
         self.view.go_to_page(row)
 
     def _on_page_clicked(self, index: int, modifiers) -> None:
@@ -598,7 +598,7 @@ class MainWindow(QMainWindow):
         else:
             rows = {index}
         if not modifiers & Qt.ShiftModifier:
-            self._anchor_row = index
+            self._anchor_row = self.thumbs.anchor_row = index
         self.thumbs.select_rows(sorted(rows))
 
     def select_all(self) -> None:

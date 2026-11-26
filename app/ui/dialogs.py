@@ -133,7 +133,7 @@ class RefreshDialog(QDialog):
             if block.full:
                 how = f"보고서에 원본 {block.total}쪽이 모두 들어 있어요 → 장 전체를 새로 바꿔요 (쪽 수가 바뀌어도 괜찮아요)"
                 if block.scattered:
-                    how += f"\n쪽들이 여러 곳에 흩어져 있어서 첫 쪽 자리({block.rows[0] + 1}쪽)에 모아 넣어요"
+                    how += "\n사이사이에 끼워 넣은 쪽은 지금 자리에 그대로 두고, 장의 쪽만 같은 번호끼리 바꿔요"
             else:
                 total = f"{block.total}쪽 중 " if block.total else ""
                 how = (f"보고서에 원본 {total}{_pages_text(block.originals)}만 들어 있어요 → 같은 번호 쪽만 바꿔요\n"

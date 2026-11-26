@@ -111,6 +111,7 @@ class ThumbnailList(QListWidget):
         self.current_row = -1
         self.fresh_rows: set[int] = set()
         self.drop_row: int | None = None
+        self.anchor_row: int | None = None   # Shift 범위 선택의 시작 쪽
         self._cache: OrderedDict[tuple, QPixmap] = OrderedDict()
         self._fresh_timer = QTimer(self, singleShot=True, interval=1600, timeout=self._clear_fresh)
 
@@ -177,6 +178,25 @@ class ThumbnailList(QListWidget):
         least = THUMB_WIDTH[self.size_name] + 2 * PAD + 16
         self.columns = max(1, width // least)
         return width // self.columns - 2  # 딱 맞으면 줄이 넘어가므로 약간 여유
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        """Shift+누르기는 '쪽 번호 범위'로 고른다.
+        Qt의 격자 배치(IconMode)는 Shift 범위를 화면 위 사각형으로 골라서, 가로 쪽(넓은 칸)에서 시작하면
+        사각형이 앞쪽 세로 쪽까지 덮어 원하지 않은 쪽이 같이 골라졌다 (2026-11-26 사용자 보고)."""
+        item = self.itemAt(event.position().toPoint())
+        mods = event.modifiers()
+        shift_range = (event.button() == Qt.LeftButton and item is not None and mods & Qt.ShiftModifier
+                       and not mods & Qt.ControlModifier)
+        anchor = self.anchor_row
+        super().mousePressEvent(event)
+        if item is None:
+            return
+        row = self.row(item)
+        if shift_range and anchor is not None and 0 <= anchor < self.count():
+            low, high = sorted((anchor, row))
+            self.select_rows(list(range(low, high + 1)))
+        elif event.button() == Qt.LeftButton:
+            self.anchor_row = row  # Shift 없이 누른 쪽이 다음 범위의 시작점
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         """휠 한 칸에 움직이는 양을 Qt 기본값의 절반으로 줄인다 (2026-11-18 사용자 요청)."""

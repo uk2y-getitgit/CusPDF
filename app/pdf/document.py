@@ -456,6 +456,33 @@ class PdfDocument:
         rotation = {self.original_page(i): self.pages[i].rotation for i in block.rows}
         self._record(f"{name} 다시 넣기")
         self.sources.append(source)
+        if block.full and block.scattered:
+            # 장 사이사이에 첨부 등을 끼워 넣은 경우: 끼워 넣은 쪽은 제자리에 두고,
+            # 장의 쪽만 같은 번호의 새 쪽으로 바꾼다 (2026-11-26 사용자 요청).
+            # 새 원본에 쪽이 늘었으면 늘어난 쪽은 장의 마지막 쪽 뒤에, 줄었으면 없어진 번호의 쪽은 뺀다.
+            rows = set(block.rows)
+            last = block.total - 1 if block.total else max(rotation)
+            pages: list[PageRef] = []
+            fresh = []
+            added = False
+            for i, ref in enumerate(self.pages):
+                if i not in rows:
+                    pages.append(ref)
+                    continue
+                k = self.original_page(i)
+                if k < new_total:
+                    fresh.append(len(pages))
+                    pages.append(PageRef(source, k, ref.rotation))
+                if k == last and not added:
+                    added = True
+                    for extra in range(last + 1, new_total):
+                        fresh.append(len(pages))
+                        pages.append(PageRef(source, extra, rotation.get(last, 0)))
+            self.pages = pages
+            if block.total and new_total != block.total:
+                notes.append(f"{name}: {block.total}쪽 → {new_total}쪽으로 바뀌었어요. "
+                             "사이에 끼워 넣은 쪽은 원래 번호 쪽 뒤에 그대로 두었으니, 자리가 맞는지 확인해주세요.")
+            return fresh, notes
         if block.full:
             drop = set(block.rows)
             at = block.rows[0]
