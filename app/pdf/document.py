@@ -90,6 +90,45 @@ def is_hwp(source: "Source | None") -> bool:
                 and source.path.suffix.lower() in (".hwp", ".hwpx"))
 
 
+def _page_text(page: pymupdf.Page) -> str:
+    """쪽 글자 (띄어쓰기·줄바꿈 무시) — 다시 넣을 때 같은 쪽 찾기용."""
+    return "".join(page.get_text("text").split())
+
+
+def _similarity(a: str, b: str) -> float:
+    """두 쪽 글자가 얼마나 비슷한지 (0~1). 4글자씩 끊은 조각이 얼마나 겹치는지로 잰다."""
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    pa = {a[i:i + 4] for i in range(max(1, len(a) - 3))}
+    pb = {b[i:i + 4] for i in range(max(1, len(b) - 3))}
+    return len(pa & pb) / len(pa | pb)
+
+
+def _align(old: list[str], new: list[str], least: float = 0.3) -> dict[int, int]:
+    """예전 쪽들과 새 쪽들을 순서를 지키며 짝짓는다 (비슷한 정도의 합이 가장 크게).
+    least보다 덜 비슷하면 짝으로 보지 않는다. 돌려주는 값: 예전 쪽 위치 → 새 쪽 위치."""
+    n, m = len(old), len(new)
+    sim = [[_similarity(old[i], new[j]) for j in range(m)] for i in range(n)]
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            pair = sim[i][j] + best[i + 1][j + 1] if sim[i][j] >= least else -1.0
+            best[i][j] = max(pair, best[i + 1][j], best[i][j + 1])
+    result: dict[int, int] = {}
+    i = j = 0
+    while i < n and j < m:
+        if sim[i][j] >= least and best[i][j] == sim[i][j] + best[i + 1][j + 1]:
+            result[i] = j
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
 @dataclass(frozen=True)
 class PageRef:
     source: Source | None   # None이면 빈 쪽
@@ -457,32 +496,9 @@ class PdfDocument:
         self._record(f"{name} 다시 넣기")
         self.sources.append(source)
         if block.full and block.scattered:
-            # 장 사이사이에 첨부 등을 끼워 넣은 경우: 끼워 넣은 쪽은 제자리에 두고,
-            # 장의 쪽만 같은 번호의 새 쪽으로 바꾼다 (2026-11-26 사용자 요청).
-            # 새 원본에 쪽이 늘었으면 늘어난 쪽은 장의 마지막 쪽 뒤에, 줄었으면 없어진 번호의 쪽은 뺀다.
-            rows = set(block.rows)
-            last = block.total - 1 if block.total else max(rotation)
-            pages: list[PageRef] = []
-            fresh = []
-            added = False
-            for i, ref in enumerate(self.pages):
-                if i not in rows:
-                    pages.append(ref)
-                    continue
-                k = self.original_page(i)
-                if k < new_total:
-                    fresh.append(len(pages))
-                    pages.append(PageRef(source, k, ref.rotation))
-                if k == last and not added:
-                    added = True
-                    for extra in range(last + 1, new_total):
-                        fresh.append(len(pages))
-                        pages.append(PageRef(source, extra, rotation.get(last, 0)))
-            self.pages = pages
-            if block.total and new_total != block.total:
-                notes.append(f"{name}: {block.total}쪽 → {new_total}쪽으로 바뀌었어요. "
-                             "사이에 끼워 넣은 쪽은 원래 번호 쪽 뒤에 그대로 두었으니, 자리가 맞는지 확인해주세요.")
-            return fresh, notes
+            placed = self._refresh_keep_inserts(block, source, rotation)
+            if placed is not None:
+                return placed
         if block.full:
             drop = set(block.rows)
             at = block.rows[0]
@@ -506,6 +522,61 @@ class PdfDocument:
         if block.total and new_total != block.total:
             notes.append(f"{name}의 쪽 수가 {block.total}쪽 → {new_total}쪽으로 바뀌었어요. "
                          "일부 쪽만 넣은 파일이라 같은 번호 쪽으로 바꿨는데, 내용이 밀렸을 수 있으니 확인해주세요.")
+        return fresh, notes
+
+    def _refresh_keep_inserts(self, block: "HwpBlock", source: Source,
+                              rotation: dict[int, int]) -> tuple[list[int], list[str]] | None:
+        """장 사이사이에 첨부 등을 끼워 넣은 장을 다시 넣는다 (2026-11-26 사용자 요청).
+        끼워 넣은 자료는 '바로 앞에 있던 장의 쪽'을 기억했다가, 새 원본에서 그 쪽과 글자 내용이 가장 비슷한 쪽을
+        찾아 그 뒤에 둔다. 그래서 원본 중간에 쪽이 늘거나 줄어도 자료가 내용을 따라간다.
+        장의 쪽 순서를 바꿔 둔 경우처럼 따라갈 수 없으면 None (같은 번호끼리 바꾸는 방식으로)."""
+        rows = block.rows
+        olds = [self.original_page(i) for i in rows]
+        if olds != sorted(set(olds)):
+            return None
+        name, new_total = block.name, source.doc.page_count
+        # 보고서를 [장 앞쪽 내용] + 장의 쪽마다 [그 뒤에 끼워 둔 쪽들] + [장 뒤쪽 내용]으로 나눈다
+        prefix = self.pages[:rows[0]]
+        suffix = self.pages[rows[-1] + 1:]
+        inserts: dict[int, list[PageRef]] = {}
+        for n, i in enumerate(rows[:-1]):
+            between = self.pages[i + 1:rows[n + 1]]
+            if between:
+                inserts[olds[n]] = between
+        old_texts = [_page_text(self.pages[i].source.doc[self.pages[i].index]) for i in rows]
+        new_texts = [_page_text(source.doc[j]) for j in range(new_total)]
+        match = _align(old_texts, new_texts)   # 예전 쪽 번호 위치 n → 새 쪽 j
+        to_new = {olds[n]: j for n, j in match.items()}
+        # 끼워 둔 자료가 붙을 새 쪽: 짝이 있으면 그 쪽, 없으면(지워졌거나 많이 바뀜) 앞쪽에서 가장 가까운 짝
+        after: dict[int, list[PageRef]] = {}
+        lost: list[int] = []
+        for k, pages in inserts.items():
+            j = to_new.get(k)
+            if j is None:
+                lost.append(k)
+                earlier = [to_new[x] for x in to_new if x < k]
+                j = max(earlier) if earlier else 0
+            after.setdefault(min(j, new_total - 1), []).extend(pages)
+        new_rotation = {j: rotation.get(olds[n], 0) for n, j in match.items()}
+        pages: list[PageRef] = list(prefix)
+        fresh = []
+        for j in range(new_total):
+            fresh.append(len(pages))
+            pages.append(PageRef(source, j, new_rotation.get(j, 0)))
+            pages.extend(after.get(j, []))
+        if new_total == 0:  # 새 원본이 비었으면 끼워 둔 자료만 남긴다
+            for k in sorted(inserts):
+                pages.extend(inserts[k])
+        pages.extend(suffix)
+        self.pages = pages
+        notes: list[str] = []
+        if block.total and new_total != block.total:
+            notes.append(f"{name}: {block.total}쪽 → {new_total}쪽으로 바뀌었어요. "
+                         "사이에 끼워 넣은 자료는 내용이 같은 쪽을 찾아 그 뒤에 두었으니, 자리가 맞는지 확인해주세요.")
+        if lost:
+            shown = ", ".join(f"{k + 1}쪽" for k in sorted(lost))
+            notes.append(f"{name}: 원본 {shown}과(와) 같은 쪽을 새 원본에서 찾지 못했어요 (지워졌거나 많이 바뀜). "
+                         "그 뒤에 있던 자료는 바로 앞쪽 뒤에 두었으니 확인해주세요.")
         return fresh, notes
 
     def relink(self, old: Path, new: Path) -> None:
